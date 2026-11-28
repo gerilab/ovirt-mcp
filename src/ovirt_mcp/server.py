@@ -27,6 +27,8 @@ from ovirt_mcp.models.cluster import (
     ClusterDetail,
     ClusterOperationResult,
     ClusterSummary,
+    SchedulingPolicyDetail,
+    SchedulingPolicySummary,
 )
 from ovirt_mcp.models.compute import (
     VmConsoleFileInfo,
@@ -51,15 +53,19 @@ from ovirt_mcp.models.disk import (
 )
 from ovirt_mcp.models.event import SystemEvent, VmEvent
 from ovirt_mcp.models.host import (
+    FenceAgentInfo,
+    FenceAgentResult,
     HostCreateResult,
     HostDeleteResult,
     HostDetail,
     HostDeviceInfo,
     HostEvent,
+    HostFenceTestResult,
     HostInstallResult,
     HostLifecycleResult,
     HostNicInfo,
     HostNumaNodeInfo,
+    HostPowerManagementResult,
     HostStats,
     HostSummary,
     HostUpgradeCheckResult,
@@ -198,7 +204,9 @@ from ovirt_mcp.tools.clusters import (
     create_cluster_tool,
     delete_cluster_tool,
     get_cluster_tool,
+    get_scheduling_policy_tool,
     list_clusters_tool,
+    list_scheduling_policies_tool,
     reset_cluster_emulated_machine_tool,
     sync_all_cluster_networks_tool,
     update_cluster_tool,
@@ -216,6 +224,7 @@ from ovirt_mcp.tools.datacenters import (
     delete_datacenter_tool,
     get_datacenter_tool,
     list_datacenters_tool,
+    update_datacenter_tool,
 )
 from ovirt_mcp.tools.disks import (
     attach_disk_tool,
@@ -231,6 +240,7 @@ from ovirt_mcp.tools.disks import (
     refresh_disk_lun_tool,
     resize_disk_tool,
     sparsify_disk_tool,
+    update_disk_tool,
 )
 from ovirt_mcp.tools.events import list_system_events_tool, list_vm_events_tool
 from ovirt_mcp.tools.host_bonding import (
@@ -242,7 +252,9 @@ from ovirt_mcp.tools.hosts import (
     approve_host_tool,
     commit_net_config_host_tool,
     copy_host_networks_tool,
+    create_host_fence_agent_tool,
     create_host_tool,
+    delete_host_fence_agent_tool,
     delete_host_tool,
     enroll_certificate_host_tool,
     force_select_spm_tool,
@@ -250,15 +262,20 @@ from ovirt_mcp.tools.hosts import (
     get_host_tool,
     list_host_devices_tool,
     list_host_events_tool,
+    list_host_fence_agents_tool,
     list_host_nics_tool,
     list_host_numa_tool,
     list_host_storage_tool,
     list_hosts_tool,
     maintenance_host_tool,
+    probe_host_fence_tool,
     refresh_host_tool,
     reinstall_host_tool,
     restart_host_tool,
+    start_host_tool,
+    stop_host_tool,
     sync_all_networks_host_tool,
+    update_host_power_management_tool,
     update_host_tool,
     upgrade_check_host_tool,
     upgrade_host_tool,
@@ -1584,30 +1601,45 @@ def ovirt_network_profile_list(
 @mcp.tool(
     name="ovirt_vm_update",
     description=(
-        "Update compute hardware resources (RAM memory in MB, CPU cores/sockets/threads), "
-        "description, or High Availability (HA) failover state for a virtual machine. "
+        "Update virtual machine configuration (display name, comment, description, RAM memory in MB, "
+        "memory guaranteed minimum, memory max ceiling, CPU topology cores/sockets/threads, custom CPU model, "
+        "HA failover state, delete protection, or cluster relocation while offline). "
         "Modifying CPU or RAM is Safe-Mode guarded and requires confirm=True when MCP_SAFE_MODE=true."
     ),
 )
 def ovirt_vm_update(
     name_or_id: str,
+    name: str | None = None,
+    description: str | None = None,
+    comment: str | None = None,
     memory_mb: int | None = None,
+    memory_guaranteed_mb: int | None = None,
+    memory_max_mb: int | None = None,
     cpu_cores: int | None = None,
     cpu_sockets: int | None = None,
     cpu_threads: int | None = None,
-    description: str | None = None,
+    custom_cpu_model: str | None = None,
     ha_enabled: bool | None = None,
+    delete_protected: bool | None = None,
+    cluster: str | None = None,
     confirm: bool = False,
 ) -> VmUpdateResult:
     """Update virtual machine resources or configuration."""
     return update_vm_tool(
         name_or_id=name_or_id,
+        name=name,
+        description=description,
+        comment=comment,
         memory_mb=memory_mb,
+        memory_guaranteed_mb=memory_guaranteed_mb,
+        memory_max_mb=memory_max_mb,
         cpu_cores=cpu_cores,
         cpu_sockets=cpu_sockets,
         cpu_threads=cpu_threads,
-        description=description,
+        custom_cpu_model=custom_cpu_model,
         ha_enabled=ha_enabled,
+        delete_protected=delete_protected,
+        cluster=cluster,
         confirm=confirm,
     )
 
@@ -1790,6 +1822,170 @@ def ovirt_host_restart(
         confirm=confirm,
         wait=wait,
         timeout_seconds=timeout_seconds,
+        dry_run=dry_run,
+    )
+
+
+@mcp.tool(
+    name="ovirt_host_stop",
+    description=(
+        "Stop / power off a hypervisor host via out-of-band power management fencing (IPMI / iLO / DRAC / fence_vmware). "
+        "Strict Enterprise Safety Guards: "
+        "1. Maintenance Gate: Host MUST be in 'maintenance' status. "
+        "Stop is strictly blocked if host is 'up' or 'preparing_for_maintenance'. "
+        "2. Zero VMs Gate: Running virtual machine count MUST be exactly 0. "
+        "3. Power Management Gate: Requires configured and enabled out-of-band power management (fence agent). "
+        "In environments without IPMI/fencing, use the Administration Portal 'Management -> SSH Management -> Stop' "
+        "or configure a fence agent using ovirt_host_fence_agent_create. "
+        "Destructive action: requires confirm=True in Safe Mode. "
+        "Set dry_run=True to preview stop without cutting power."
+    ),
+)
+def ovirt_host_stop(
+    name_or_id: str,
+    confirm: bool = False,
+    wait: bool = False,
+    timeout_seconds: int = 300,
+    dry_run: bool = False,
+) -> HostLifecycleResult:
+    """Stop / power off a hypervisor host via power management fencing."""
+    return stop_host_tool(
+        name_or_id=name_or_id,
+        confirm=confirm,
+        wait=wait,
+        timeout_seconds=timeout_seconds,
+        dry_run=dry_run,
+    )
+
+
+@mcp.tool(
+    name="ovirt_host_start",
+    description=(
+        "Power on a stopped hypervisor host via out-of-band power management (fencing / IPMI). "
+        "Reversible counterpart to ovirt_host_stop! "
+        "Destructive action: requires confirm=True in Safe Mode. "
+        "Set dry_run=True to validate gates and preview start without executing fence action."
+    ),
+)
+def ovirt_host_start(
+    name_or_id: str,
+    confirm: bool = False,
+    wait: bool = False,
+    timeout_seconds: int = 300,
+    dry_run: bool = False,
+) -> HostLifecycleResult:
+    """Power on a stopped hypervisor host via power management fencing."""
+    return start_host_tool(
+        name_or_id=name_or_id,
+        confirm=confirm,
+        wait=wait,
+        timeout_seconds=timeout_seconds,
+        dry_run=dry_run,
+    )
+
+
+@mcp.tool(
+    name="ovirt_host_fence_test",
+    description=(
+        "Test out-of-band power management / fence connectivity and query power state for a host. "
+        "Equivalent to clicking 'Test' in the oVirt Administration Portal Power Management tab. "
+        "Performs a non-disruptive status probe against configured fence agents via proxy host."
+    ),
+)
+def ovirt_host_fence_test(name_or_id: str) -> HostFenceTestResult:
+    """Test out-of-band power management connectivity and power status."""
+    return probe_host_fence_tool(name_or_id=name_or_id)
+
+
+@mcp.tool(
+    name="ovirt_host_power_management_update",
+    description=(
+        "Enable, disable, or configure out-of-band power management settings for a hypervisor host. "
+        "Configure enabled status, automatic engine fencing, and kdump detection. "
+        "Set dry_run=True to preview changes without saving."
+    ),
+)
+def ovirt_host_power_management_update(
+    name_or_id: str,
+    enabled: bool | None = None,
+    automatic_pm_enabled: bool | None = None,
+    kdump_detection: bool | None = None,
+    dry_run: bool = False,
+) -> HostPowerManagementResult:
+    """Update host power management configuration."""
+    return update_host_power_management_tool(
+        name_or_id=name_or_id,
+        enabled=enabled,
+        automatic_pm_enabled=automatic_pm_enabled,
+        kdump_detection=kdump_detection,
+        dry_run=dry_run,
+    )
+
+
+@mcp.tool(
+    name="ovirt_host_fence_agent_list",
+    description="List all out-of-band power management fence agents configured for a hypervisor host.",
+)
+def ovirt_host_fence_agent_list(name_or_id: str) -> list[FenceAgentInfo]:
+    """List fence agents configured for a host."""
+    return list_host_fence_agents_tool(name_or_id=name_or_id)
+
+
+@mcp.tool(
+    name="ovirt_host_fence_agent_create",
+    description=(
+        "Add a new out-of-band power management fence agent (IPMI, iLO, DRAC, APC, etc.) to a hypervisor host. "
+        "Set dry_run=True to preview addition without persisting."
+    ),
+)
+def ovirt_host_fence_agent_create(
+    name_or_id: str,
+    type: str,
+    address: str,
+    username: str,
+    password: str,
+    order: int = 1,
+    port: int | None = None,
+    options: str | None = None,
+    concurrent: bool = False,
+    encrypt_options: bool = False,
+    dry_run: bool = False,
+) -> FenceAgentResult:
+    """Add a new fence agent to a host."""
+    return create_host_fence_agent_tool(
+        name_or_id=name_or_id,
+        type=type,
+        address=address,
+        username=username,
+        password=password,
+        order=order,
+        port=port,
+        options=options,
+        concurrent=concurrent,
+        encrypt_options=encrypt_options,
+        dry_run=dry_run,
+    )
+
+
+@mcp.tool(
+    name="ovirt_host_fence_agent_delete",
+    description=(
+        "Delete an out-of-band power management fence agent from a hypervisor host. "
+        "Destructive action: requires confirm=True in Safe Mode. "
+        "Set dry_run=True to preview deletion without executing."
+    ),
+)
+def ovirt_host_fence_agent_delete(
+    name_or_id: str,
+    agent_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> FenceAgentResult:
+    """Delete a fence agent from a host."""
+    return delete_host_fence_agent_tool(
+        name_or_id=name_or_id,
+        agent_id=agent_id,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -2852,10 +3048,11 @@ def ovirt_cluster_get(name_or_id: str) -> ClusterDetail:
 @mcp.tool(
     name="ovirt_cluster_update",
     description=(
-        "Update configuration, live migration convergence parameters, scheduling policy, "
-        "fencing rules, and metadata for a cluster. Operational settings (migration policies, "
-        "scheduling policies, fencing, comment) are applied online dynamically without requiring "
-        "cluster or host maintenance mode."
+        "Update settings, live migration policies, workload scheduling policy, scheduling policy properties "
+        "(HighUtilization 50-99%, LowUtilization 0-49%, CpuOverCommitDurationMinutes in minutes, "
+        "VCpuToPhysicalCpuRatio as decimal ratio 0.0-2.9 NOT percentage, HostsInReserve, etc.), "
+        "memory ballooning optimization, HA reservation, KSM de-duplication, memory overcommit ratio, "
+        "error handling, switch type ('legacy'/'ovs'), MAC pool, fencing rules, and metadata for a cluster."
     ),
 )
 def ovirt_cluster_update(
@@ -2863,6 +3060,8 @@ def ovirt_cluster_update(
     name: str | None = None,
     description: str | None = None,
     comment: str | None = None,
+    cpu_type: str | None = None,
+    compatibility_version: str | None = None,
     migration_auto_converge: str | None = None,
     migration_compressed: str | None = None,
     migration_encrypted: str | None = None,
@@ -2873,6 +3072,14 @@ def ovirt_cluster_update(
     migration_policy_id: str | None = None,
     scheduling_policy_id: str | None = None,
     scheduling_policy_name: str | None = None,
+    scheduling_policy_properties: dict[str, str] | None = None,
+    ballooning_enabled: bool | None = None,
+    ha_reservation: bool | None = None,
+    ksm_enabled: bool | None = None,
+    memory_overcommit_percent: int | None = None,
+    error_handling: str | None = None,
+    switch_type: str | None = None,
+    mac_pool_id: str | None = None,
     fencing_enabled: bool | None = None,
     skip_fencing_if_connectivity_broken: bool | None = None,
     skip_fencing_if_sd_active: bool | None = None,
@@ -2884,6 +3091,8 @@ def ovirt_cluster_update(
         name=name,
         description=description,
         comment=comment,
+        cpu_type=cpu_type,
+        compatibility_version=compatibility_version,
         migration_auto_converge=migration_auto_converge,
         migration_compressed=migration_compressed,
         migration_encrypted=migration_encrypted,
@@ -2894,6 +3103,14 @@ def ovirt_cluster_update(
         migration_policy_id=migration_policy_id,
         scheduling_policy_id=scheduling_policy_id,
         scheduling_policy_name=scheduling_policy_name,
+        scheduling_policy_properties=scheduling_policy_properties,
+        ballooning_enabled=ballooning_enabled,
+        ha_reservation=ha_reservation,
+        ksm_enabled=ksm_enabled,
+        memory_overcommit_percent=memory_overcommit_percent,
+        error_handling=error_handling,
+        switch_type=switch_type,
+        mac_pool_id=mac_pool_id,
         fencing_enabled=fencing_enabled,
         skip_fencing_if_connectivity_broken=skip_fencing_if_connectivity_broken,
         skip_fencing_if_sd_active=skip_fencing_if_sd_active,
@@ -2933,6 +3150,35 @@ def ovirt_cluster_reset_emulated_machine(
     return reset_cluster_emulated_machine_tool(
         name_or_id=name_or_id, dry_run=dry_run, confirm=confirm
     )
+
+
+@mcp.tool(
+    name="ovirt_scheduling_policy_list",
+    description=(
+        "List all workload scheduling policies defined in oVirt / OLVM (e.g. evenly_distributed, "
+        "power_saving, vm_evenly_distributed, cluster_maintenance, none)."
+    ),
+)
+def ovirt_scheduling_policy_list(
+    search: str | None = None,
+) -> list[SchedulingPolicySummary]:
+    """List cluster workload scheduling policies."""
+    return list_scheduling_policies_tool(search=search)
+
+
+@mcp.tool(
+    name="ovirt_scheduling_policy_get",
+    description=(
+        "Retrieve detailed parameters, configurable threshold properties (e.g. HighUtilization, "
+        "LowUtilization, CpuOverCommitDurationMinutes), and filter/weight/load-balancing units "
+        "of a specific scheduling policy by name or UUID."
+    ),
+)
+def ovirt_scheduling_policy_get(
+    name_or_id: str,
+) -> SchedulingPolicyDetail:
+    """Retrieve detailed scheduling policy configuration."""
+    return get_scheduling_policy_tool(name_or_id=name_or_id)
 
 
 @mcp.tool(
@@ -3786,6 +4032,34 @@ def ovirt_disk_delete(
 
 
 @mcp.tool(
+    name="ovirt_disk_update",
+    description=(
+        "Update metadata and attributes of an existing virtual disk (alias / display name, "
+        "description, wipe_after_delete zeroing flag, shareable multi-VM flag, or read_only flag)."
+    ),
+)
+def ovirt_disk_update(
+    name_or_id: str,
+    alias: str | None = None,
+    description: str | None = None,
+    wipe_after_delete: bool | None = None,
+    shareable: bool | None = None,
+    read_only: bool | None = None,
+    dry_run: bool = False,
+) -> DiskDetail:
+    """Update virtual disk attributes."""
+    return update_disk_tool(
+        name_or_id=name_or_id,
+        alias=alias,
+        description=description,
+        wipe_after_delete=wipe_after_delete,
+        shareable=shareable,
+        read_only=read_only,
+        dry_run=dry_run,
+    )
+
+
+@mcp.tool(
     name="ovirt_vm_clone",
     description=(
         "Clone an existing virtual machine to create a new independent VM with optional target cluster, "
@@ -3817,7 +4091,12 @@ def ovirt_vm_clone(
 
 @mcp.tool(
     name="ovirt_cluster_create",
-    description="Create a new virtualization cluster in a target Data Center in oVirt / OLVM.",
+    description=(
+        "Create a new virtualization cluster in a target Data Center in oVirt / OLVM with optional "
+        "scheduling policy, threshold properties (HighUtilization 50-99%, LowUtilization 0-49%, "
+        "CpuOverCommitDurationMinutes in minutes, VCpuToPhysicalCpuRatio as decimal ratio 0.0-2.9 NOT percentage), "
+        "memory ballooning, HA reservation, KSM de-duplication, fencing, and network switch configuration."
+    ),
 )
 def ovirt_cluster_create(
     name: str,
@@ -3826,6 +4105,17 @@ def ovirt_cluster_create(
     description: str | None = None,
     comment: str | None = None,
     compatibility_version: str | None = None,
+    scheduling_policy_id: str | None = None,
+    scheduling_policy_name: str | None = None,
+    scheduling_policy_properties: dict[str, str] | None = None,
+    ballooning_enabled: bool | None = None,
+    ha_reservation: bool | None = None,
+    ksm_enabled: bool | None = None,
+    fencing_enabled: bool | None = None,
+    switch_type: str | None = None,
+    memory_overcommit_percent: int | None = None,
+    error_handling: str | None = None,
+    mac_pool_id: str | None = None,
     dry_run: bool = False,
 ) -> ClusterOperationResult:
     """Create a new virtualization cluster."""
@@ -3836,6 +4126,17 @@ def ovirt_cluster_create(
         description=description,
         comment=comment,
         compatibility_version=compatibility_version,
+        scheduling_policy_id=scheduling_policy_id,
+        scheduling_policy_name=scheduling_policy_name,
+        scheduling_policy_properties=scheduling_policy_properties,
+        ballooning_enabled=ballooning_enabled,
+        ha_reservation=ha_reservation,
+        ksm_enabled=ksm_enabled,
+        fencing_enabled=fencing_enabled,
+        switch_type=switch_type,
+        memory_overcommit_percent=memory_overcommit_percent,
+        error_handling=error_handling,
+        mac_pool_id=mac_pool_id,
         dry_run=dry_run,
     )
 
@@ -3906,9 +4207,37 @@ def ovirt_datacenter_delete(
 
 
 @mcp.tool(
+    name="ovirt_datacenter_update",
+    description="Update settings of an existing Data Center (display name, description, comment, compatibility version, or quota enforcement mode).",
+)
+def ovirt_datacenter_update(
+    name_or_id: str,
+    name: str | None = None,
+    description: str | None = None,
+    comment: str | None = None,
+    compatibility_version: str | None = None,
+    quota_mode: str | None = None,
+    mac_pool_id: str | None = None,
+    dry_run: bool = False,
+) -> DataCenterDetail:
+    """Update Data Center configuration."""
+    return update_datacenter_tool(
+        name_or_id=name_or_id,
+        name=name,
+        description=description,
+        comment=comment,
+        compatibility_version=compatibility_version,
+        quota_mode=quota_mode,
+        mac_pool_id=mac_pool_id,
+        dry_run=dry_run,
+    )
+
+
+@mcp.tool(
     name="ovirt_host_update",
     description=(
-        "Update hypervisor host configuration (display name, comment, or cluster relocation while in maintenance)."
+        "Update hypervisor host configuration (display name, comment, cluster relocation while in maintenance, "
+        "management IP/FQDN address, SSH port, or SPM priority score)."
     ),
 )
 def ovirt_host_update(
@@ -3916,6 +4245,9 @@ def ovirt_host_update(
     name: str | None = None,
     comment: str | None = None,
     cluster: str | None = None,
+    address: str | None = None,
+    ssh_port: int | None = None,
+    spm_priority: int | None = None,
     dry_run: bool = False,
 ) -> HostDetail:
     """Update hypervisor host configuration."""
@@ -3924,6 +4256,9 @@ def ovirt_host_update(
         name=name,
         comment=comment,
         cluster=cluster,
+        address=address,
+        ssh_port=ssh_port,
+        spm_priority=spm_priority,
         dry_run=dry_run,
     )
 

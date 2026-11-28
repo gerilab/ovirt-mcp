@@ -1,8 +1,8 @@
 # oVirt / OLVM MCP Server - Complete Tool Reference Catalog
 
-> **Architecture Note:** This document provides the complete, authoritative parameter reference, input/output schemas, safety rules, and example responses for all **186 tools** provided by `ovirt-mcp`. For server installation, architecture, authentication, and client configuration, refer back to [README.md](README.md).
+> **Architecture Note:** This document provides the complete, authoritative parameter reference, input/output schemas, safety rules, and example responses for all **197 tools** provided by `ovirt-mcp`. For server installation, architecture, authentication, and client configuration, refer back to [README.md](README.md).
 >
-> **Lifecycle Safety & Pre-flight Guards:** All 186 tools enforce centralized **Pre-flight Status Guards** that validate target entity states and strictly prevent invalid mutations during transitional states (`saving_state`, `image_locked`, `reboot`, etc.). For comprehensive state machine documentation, visual Mermaid diagrams, and remediation guides, see [docs/STATUS_GUARDS.md](docs/STATUS_GUARDS.md).
+> **Lifecycle Safety & Pre-flight Guards:** All 197 tools enforce centralized **Pre-flight Status Guards** that validate target entity states and strictly prevent invalid mutations during transitional states (`saving_state`, `image_locked`, `reboot`, etc.). For comprehensive state machine documentation, visual Mermaid diagrams, and remediation guides, see [docs/STATUS_GUARDS.md](docs/STATUS_GUARDS.md).
 
 ## Table of Contents
 
@@ -896,16 +896,23 @@ Lists available virtual network interface profiles (vNIC profiles) across logica
 
 ### 37. `ovirt_vm_update`
 
-Updates virtual machine compute resources (RAM memory in MB, CPU cores/sockets/threads), description, or High Availability failover status. Modifying hardware CPU or memory is Safe-Mode guarded and requires explicit `confirm=True`.
+Updates virtual machine compute resources (RAM memory in MB, memory ballooning limits, CPU cores/sockets/threads, custom CPU model), display name, comment, description, High Availability failover status, delete protection, or cluster relocation while offline. Modifying hardware CPU or memory is Safe-Mode guarded and requires explicit `confirm=True`.
 
 - **Inputs:**
   - `name_or_id` *(string, required)*: VM display name or UUID.
+  - `name` *(string, optional)*: New display name for the virtual machine.
+  - `description` *(string, optional)*: Updated description text.
+  - `comment` *(string, optional)*: Updated administrative comment.
   - `memory_mb` *(int, optional)*: New RAM allocation in megabytes.
+  - `memory_guaranteed_mb` *(int, optional)*: Minimum guaranteed physical RAM allocation in megabytes (ballooning floor).
+  - `memory_max_mb` *(int, optional)*: Maximum physical RAM allocation ceiling in megabytes (memory hotplug limit).
   - `cpu_cores` *(int, optional)*: CPU cores per socket.
   - `cpu_sockets` *(int, optional)*: CPU sockets count.
   - `cpu_threads` *(int, optional)*: Threads per CPU core.
-  - `description` *(string, optional)*: Updated description text.
+  - `custom_cpu_model` *(string, optional)*: Custom CPU model name override.
   - `ha_enabled` *(bool, optional)*: Enable or disable High Availability.
+  - `delete_protected` *(bool, optional)*: Enable or disable protection against accidental VM deletion.
+  - `cluster` *(string, optional)*: Target cluster name or UUID to migrate/move the VM to (requires VM to be down).
   - `confirm` *(bool, optional, default: false)*: Safe-mode confirmation flag.
 - **Outputs (`VmUpdateResult`):**
   - `success`: Boolean indicating success.
@@ -914,6 +921,10 @@ Updates virtual machine compute resources (RAM memory in MB, CPU cores/sockets/t
   - `memory_mb`: Confirmed RAM size in MB.
   - `cpu_cores`: Confirmed vCPU cores.
   - `ha_enabled`: Confirmed HA flag.
+  - `description`: Confirmed description.
+  - `comment`: Confirmed comment.
+  - `delete_protected`: Confirmed delete protection status.
+  - `cluster`: Target cluster name if relocated.
   - `message`: Outcome description.
 
 ---
@@ -1813,16 +1824,18 @@ Retrieves deep technical configuration and capability profile of a virtualizatio
 
 ### 89. `ovirt_cluster_update`
 
-Updates configuration, live migration convergence parameters, scheduling policy, fencing rules, and metadata for an existing virtualization cluster.
+Updates configuration, live migration convergence parameters, scheduling policy, scheduling policy threshold properties, memory ballooning, HA reservation, KSM de-duplication, memory overcommit ratio, switch backend, MAC pool, fencing rules, and metadata for an existing virtualization cluster.
 
 > [!NOTE]
-> Operational settings (live migration policies, scheduling policies, fencing rules, administrator comments, and descriptions) are applied online dynamically without requiring cluster or host maintenance mode.
+> Operational settings (live migration policies, scheduling policies, custom threshold properties, fencing rules, administrator comments, and descriptions) are applied online dynamically without requiring cluster or host maintenance mode.
 
 - **Inputs:**
   - `name_or_id` *(string, required)*: Cluster display name or UUID.
   - `name` *(string, optional)*: Optional new display name for the cluster.
   - `description` *(string, optional)*: Optional descriptive summary.
   - `comment` *(string, optional)*: Optional administrative comment.
+  - `cpu_type` *(string, optional)*: CPU model family override.
+  - `compatibility_version` *(string, optional)*: Target cluster compatibility version (e.g. `"4.7"`).
   - `migration_auto_converge` *(string, optional)*: VM live migration auto-converge throttling (`"true"`, `"false"`, `"inherit"`).
   - `migration_compressed` *(string, optional)*: Memory page compression during live migration (`"true"`, `"false"`, `"inherit"`).
   - `migration_encrypted` *(string, optional)*: Migration TLS encryption policy (`"true"`, `"false"`, `"inherit"`).
@@ -1833,6 +1846,26 @@ Updates configuration, live migration convergence parameters, scheduling policy,
   - `migration_policy_id` *(string, optional)*: UUID of migration convergence policy.
   - `scheduling_policy_id` *(string, optional)*: UUID of workload placement scheduling policy.
   - `scheduling_policy_name` *(string, optional)*: Name of scheduling policy (e.g. `"evenly_distributed"`, `"power_saving"`). Automatically resolved to UUID.
+  - `scheduling_policy_properties` *(dict[str, str], optional)*: Custom threshold key-value properties for the scheduling policy. Automatically normalized and validated against official oVirt / OLVM engine rules:
+    - `HighUtilization`: High CPU load threshold percentage (**50–99%**, default: 80). Values below 50% or above 99% are rejected.
+    - `LowUtilization`: Low CPU load threshold percentage (**0–49%**, default: 20, must be strictly lower than HighUtilization).
+    - `CpuOverCommitDurationMinutes`: Duration in minutes (**>= 1 minute**, default: 2) a host must continuously breach threshold before triggering VM migration.
+    - `VCpuToPhysicalCpuRatio`: Maximum ratio of vCPUs to physical CPU cores (**0.0 to 2.9**, or 0 for unlimited). **This is a decimal ratio, NOT a percentage** (e.g. `1.5` or `2.0`).
+    - `MinFreeMemoryForUnderUtilized`: Free RAM in MB required on under-utilized host (**>= 1 MB**).
+    - `MaxFreeMemoryForOverUtilized`: Free RAM in MB threshold for over-utilized host (**>= 1 MB**).
+    - `HostsInReserve`: Number of reserve hosts to keep awake during power-saving (**>= 0**).
+    - `EnableAutomaticHostPowerManagement`: Auto power-management flag (`"true"` / `"false"`).
+    - `HeSparesCount`: Spare host count reserved for Hosted Engine failover (**>= 0**).
+    - `HighVmCount`: VM count threshold in VM-based even distribution (**>= 0**).
+    - `MigrationThreshold`: VM count difference threshold triggering live migration (**>= 2**).
+    - `SpmVmGrace`: VM count capacity deduction for the SPM host (**>= 0**).
+  - `ballooning_enabled` *(boolean, optional)*: Enable memory ballooning optimization for the cluster.
+  - `ha_reservation` *(boolean, optional)*: Enforce High Availability spare host capacity reservation.
+  - `ksm_enabled` *(boolean, optional)*: Enable Kernel Samepage Merging (KSM) memory de-duplication.
+  - `memory_overcommit_percent` *(integer, optional)*: Memory overcommit ratio percentage (e.g. 100, 150, 200).
+  - `error_handling` *(string, optional)*: VM error handling policy on host failure (`"migrate"`, `"do_not_migrate"`, `"migrate_highly_available"`).
+  - `switch_type` *(string, optional)*: Virtual switch backend (`"legacy"` / `"linux_bridge"`, `"ovs"`).
+  - `mac_pool_id` *(string, optional)*: MAC address pool UUID assigned to cluster.
   - `fencing_enabled` *(boolean, optional)*: Whether host IPMI/power fencing is enabled for the cluster.
   - `skip_fencing_if_connectivity_broken` *(boolean, optional)*: Skip fencing if host network/storage connectivity is severed.
   - `skip_fencing_if_sd_active` *(boolean, optional)*: Skip fencing if storage domain heartbeats are active.
@@ -3285,7 +3318,7 @@ Clone an existing virtual machine to create a new independent VM with optional t
 
 ### 163. `ovirt_cluster_create`
 
-Create a new virtualization cluster in a target Data Center in oVirt / OLVM, specifying CPU type, description, comment, and compatibility version.
+Create a new virtualization cluster in a target Data Center in oVirt / OLVM, specifying CPU type, description, comment, compatibility version, scheduling policy, threshold properties, memory ballooning, HA reservation, KSM de-duplication, memory overcommit ratio, switch backend, and MAC pool.
 
 - **Inputs:**
   - `name` *(string, required)*: Display name for the new cluster.
@@ -3294,6 +3327,17 @@ Create a new virtualization cluster in a target Data Center in oVirt / OLVM, spe
   - `description` *(string, optional)*: Cluster description.
   - `comment` *(string, optional)*: Administrative comment.
   - `compatibility_version` *(string, optional)*: Compatibility level version string (e.g. `'4.7'`).
+  - `scheduling_policy_id` *(string, optional)*: UUID of workload placement scheduling policy.
+  - `scheduling_policy_name` *(string, optional)*: Name of scheduling policy (e.g. `"evenly_distributed"`, `"power_saving"`).
+  - `scheduling_policy_properties` *(dict[str, str], optional)*: Custom threshold properties for scheduling policy (e.g. `HighUtilization` 50-99%, `LowUtilization` 0-49%, `CpuOverCommitDurationMinutes` >= 1, `VCpuToPhysicalCpuRatio` 0.0-2.9 ratio, etc.).
+  - `ballooning_enabled` *(boolean, optional)*: Enable memory ballooning optimization.
+  - `ha_reservation` *(boolean, optional)*: Enforce HA spare host capacity reservation.
+  - `ksm_enabled` *(boolean, optional)*: Enable Kernel Samepage Merging memory de-duplication.
+  - `fencing_enabled` *(boolean, optional)*: Enable host fencing for the cluster.
+  - `switch_type` *(string, optional)*: Virtual switch backend (`"legacy"` / `"linux_bridge"`, `"ovs"`).
+  - `memory_overcommit_percent` *(integer, optional)*: Memory overcommit ratio percentage (e.g. 100, 150, 200).
+  - `error_handling` *(string, optional)*: VM error handling policy (`"migrate"`, `"do_not_migrate"`, `"migrate_highly_available"`).
+  - `mac_pool_id` *(string, optional)*: MAC pool UUID assigned to cluster.
   - `dry_run` *(bool, optional, default: false)*: Validates cluster parameters and target Data Center without creating.
 - **Outputs (`ClusterOperationResult`):**
   - `success`: Boolean execution status.
@@ -3366,13 +3410,16 @@ Delete a Data Center from oVirt / OLVM inventory. Pre-flight verification enforc
 
 ### 167. `ovirt_host_update`
 
-Update hypervisor host configuration in oVirt / OLVM, including display name, administrative comment, or moving the host to a different cluster (host must be in maintenance mode for cluster relocation).
+Update hypervisor host configuration in oVirt / OLVM, including display name, administrative comment, management address (IP/FQDN), SSH port, SPM priority score, or moving the host to a different cluster (host must be in maintenance mode for cluster relocation).
 
 - **Inputs:**
   - `name_or_id` *(string, required)*: Hypervisor host display name or UUID.
   - `name` *(string, optional)*: Updated display name.
   - `comment` *(string, optional)*: Updated comment.
   - `cluster` *(string, optional)*: Target cluster name or UUID for relocation.
+  - `address` *(string, optional)*: Updated management IP address or FQDN.
+  - `ssh_port` *(integer, optional)*: Management SSH daemon port.
+  - `spm_priority` *(integer, optional)*: Storage Pool Manager priority score (1-10).
   - `dry_run` *(bool, optional, default: false)*: Simulates update and validates host state without applying changes.
 - **Outputs (`HostDetail`):**
   - Full updated host detail representation including hardware info, cluster, and status.
@@ -3672,6 +3719,304 @@ Create a new independent virtual machine cloned directly from an existing point-
   - `dry_run` *(bool, optional, default: false)*: Simulates snapshot clone without creating the VM.
 - **Outputs (`VmCloneResult`):**
   - Source VM ID/name, cloned VM ID/name, and operation confirmation message.
+
+---
+
+### 187. `ovirt_scheduling_policy_list`
+
+List all workload scheduling policies defined in oVirt / OLVM (e.g. `evenly_distributed`, `power_saving`, `vm_evenly_distributed`, `cluster_maintenance`, `none`) along with default properties and lock status.
+
+- **Inputs:**
+  - `search` *(string, optional)*: Free-text search filter for policy name or description.
+- **Outputs:** `list[SchedulingPolicySummary]`
+  - `id`: Scheduling policy UUID.
+  - `name`: Scheduling policy name.
+  - `description`: Descriptive explanation of policy behavior.
+  - `is_default`: Whether this is the system default policy.
+  - `is_locked`: Whether this is a built-in immutable policy.
+  - `properties`: Default threshold key-value properties.
+
+---
+
+### 188. `ovirt_scheduling_policy_get`
+
+Retrieve detailed parameters, configurable threshold properties (e.g. `HighUtilization`, `LowUtilization`, `CpuOverCommitDurationMinutes`), and internal filter/weight/load-balancing policy units for a specific scheduling policy by name or UUID.
+
+- **Inputs:**
+  - `name_or_id` *(string, required)*: Scheduling policy name or UUID.
+- **Outputs:** `SchedulingPolicyDetail`
+  - `id`: Scheduling policy UUID.
+  - `name`: Scheduling policy name.
+  - `description`: Detailed description.
+  - `is_default`: Whether this is the system default policy.
+  - `is_locked`: Whether built-in immutable policy.
+  - `properties`: Configured threshold key-value properties.
+  - `filters`: Attached filter policy unit IDs.
+  - `weights`: Attached weighting policy unit IDs.
+  - `balances`: Attached load-balancing policy unit IDs.
+
+---
+
+### 189. `ovirt_datacenter_update`
+
+Update configuration settings of an existing Data Center (display name, description, comment, compatibility version, or quota enforcement mode).
+
+- **Inputs:**
+  - `name_or_id` *(string, required)*: Target Data Center name or UUID.
+  - `name` *(string, optional)*: Updated display name.
+  - `description` *(string, optional)*: Updated description text.
+  - `comment` *(string, optional)*: Updated administrative comment.
+  - `compatibility_version` *(string, optional)*: Compatibility level version string (e.g. `"4.7"`).
+  - `quota_mode` *(string, optional)*: Quota enforcement mode (`"disabled"`, `"audit"`, `"enabled"`).
+  - `mac_pool_id` *(string, optional)*: Default MAC pool UUID.
+  - `dry_run` *(bool, optional, default: false)*: Simulates update without persisting changes.
+- **Outputs (`DataCenterDetail`):**
+  - Updated Data Center technical specification.
+
+---
+
+### 190. `ovirt_disk_update`
+
+Update metadata and attributes of an existing virtual disk (alias / display name, description, `wipe_after_delete` zeroing flag, `shareable` multi-VM attachment flag, or `read_only` flag). Enforces pre-flight status guard requiring the disk to be in `ok` state.
+
+- **Inputs:**
+  - `name_or_id` *(string, required)*: Virtual disk name/alias or UUID.
+  - `alias` *(string, optional)*: New alias / display name for the disk.
+  - `description` *(string, optional)*: Updated disk description.
+  - `wipe_after_delete` *(bool, optional)*: Enable or disable disk zeroing upon deletion.
+  - `shareable` *(bool, optional)*: Whether disk can be concurrently attached to multiple VMs.
+  - `read_only` *(bool, optional)*: Whether disk is mounted as read-only.
+  - `dry_run` *(bool, optional, default: false)*: Simulates update without persisting changes.
+- **Outputs (`DiskDetail`):**
+  - Updated virtual disk detail representation.
+
+---
+
+### 191. `ovirt_host_stop`
+
+Stop and power off a hypervisor host via out-of-band power management fencing (IPMI, iLO, DRAC, or VMware SOAP).
+
+- **Enterprise Safety Matrix ("Guard-Before-Act"):**
+  1. *Maintenance Gate:* Host MUST be in `maintenance` status. Strictly blocks if host is `up`, `preparing_for_maintenance`, or in a transitional state.
+  2. *Zero VMs Gate:* Active running virtual machines count MUST be exactly `0`.
+  3. *Power Management Gate:* Verifies that physical out-of-band fencing is configured and enabled in oVirt / OLVM.
+  4. *Safe Mode Gate:* Destructive action requiring explicit confirmation (`confirm=True`) or `dry_run=True`.
+- **Inputs:**
+  - `name_or_id` *(string, required)*: Display name or UUID of the hypervisor host.
+  - `confirm` *(bool, optional, default: false)*: Explicit confirmation flag required in Safe Mode (`MCP_SAFE_MODE=true`).
+  - `wait` *(bool, optional, default: false)*: Blocks synchronously until the host reaches `down` state.
+  - `timeout_seconds` *(integer, optional, default: 300)*: Maximum wait duration.
+  - `dry_run` *(bool, optional, default: false)*: Simulates safety gate validation without triggering fence power-off.
+- **Outputs (`HostLifecycleResult`):**
+  - Host UUID, host name, action (`"stop"`), previous status, current status, active VMs count, dry-run indicator, and outcome message.
+
+**Example Output:**
+```json
+{
+  "success": true,
+  "action": "stop",
+  "host_id": "7a3f4e21-0b89-4d8b-b1a3-2c4e5f6a7b8c",
+  "host_name": "node02.example.com",
+  "previous_status": "maintenance",
+  "current_status": "down",
+  "active_vms_count": 0,
+  "dry_run": false,
+  "message": "Host 'node02.example.com' stopped successfully via power management fencing (status: down)."
+}
+```
+
+---
+
+### 192. `ovirt_host_start`
+
+Power on a stopped hypervisor host via out-of-band power management fencing (IPMI, iLO, DRAC, or VMware SOAP).
+
+- **Enterprise Safety Matrix ("Guard-Before-Act"):**
+  1. *Status Gate:* Host MUST be in `down` status. Idempotently reports success if already `up`.
+  2. *Power Management Gate:* Verifies that out-of-band fencing is configured and enabled.
+  3. *Safe Mode Gate:* Destructive action requiring explicit confirmation (`confirm=True`) or `dry_run=True`.
+- **Inputs:**
+  - `name_or_id` *(string, required)*: Display name or UUID of the hypervisor host.
+  - `confirm` *(bool, optional, default: false)*: Explicit confirmation flag required in Safe Mode (`MCP_SAFE_MODE=true`).
+  - `wait` *(bool, optional, default: false)*: Blocks synchronously until the host powers on and reaches `up` or `maintenance`.
+  - `timeout_seconds` *(integer, optional, default: 300)*: Maximum wait duration.
+  - `dry_run` *(bool, optional, default: false)*: Simulates safety gate validation without triggering power-on.
+- **Outputs (`HostLifecycleResult`):**
+  - Host UUID, host name, action (`"start"`), previous status, current status, active VMs count, dry-run indicator, and outcome message.
+
+**Example Output:**
+```json
+{
+  "success": true,
+  "action": "start",
+  "host_id": "7a3f4e21-0b89-4d8b-b1a3-2c4e5f6a7b8c",
+  "host_name": "node02.example.com",
+  "previous_status": "down",
+  "current_status": "up",
+  "active_vms_count": 0,
+  "dry_run": false,
+  "message": "Host 'node02.example.com' powered on successfully via fence agent (status: up)."
+}
+```
+
+---
+
+### 193. `ovirt_host_fence_test`
+
+Probe and test out-of-band power management / fence connectivity and query current physical power state (`on`, `off`, `unknown`) from the fence agent without altering host state.
+
+- **Inputs:**
+  - `name_or_id` *(string, required)*: Display name or UUID of the hypervisor host.
+- **Outputs (`HostFenceTestResult`):**
+  - `host_id`: Hypervisor host UUID.
+  - `host_name`: Hypervisor host display name or FQDN.
+  - `power_management_enabled`: Whether power management is enabled in oVirt / OLVM.
+  - `test_succeeded`: Whether the fence agent connectivity probe succeeded.
+  - `power_status`: Hardware power status (`"on"`, `"off"`, `"unknown"`).
+  - `message`: Diagnostic message explaining probe results or failure reasons.
+
+**Example Output:**
+```json
+{
+  "host_id": "7a3f4e21-0b89-4d8b-b1a3-2c4e5f6a7b8c",
+  "host_name": "node02.example.com",
+  "power_management_enabled": true,
+  "test_succeeded": true,
+  "power_status": "on",
+  "message": "Power management test for host 'node02.example.com' succeeded. Reported status: on."
+}
+```
+
+---
+
+### 194. `ovirt_host_power_management_update`
+
+Enable, disable, or configure out-of-band power management settings for a hypervisor host (fencing enablement, automatic power management / power-saving policy participation, and kdump detection).
+
+- **Enterprise Safety Matrix:**
+  - Enforces read-only restrictions and supports `dry_run=True` simulation.
+- **Inputs:**
+  - `name_or_id` *(string, required)*: Display name or UUID of the hypervisor host.
+  - `enabled` *(bool, optional)*: Enable or disable out-of-band power management.
+  - `automatic_pm_enabled` *(bool, optional)*: Allow the cluster policy to automatically power off host during low utilization.
+  - `kdump_detection` *(bool, optional)*: Enable or disable kernel crashdump detection before fencing.
+  - `dry_run` *(bool, optional, default: false)*: Simulates configuration update without applying changes.
+- **Outputs (`HostPowerManagementResult`):**
+  - Outcome details and updated power management configuration summary.
+
+**Example Output:**
+```json
+{
+  "success": true,
+  "host_id": "7a3f4e21-0b89-4d8b-b1a3-2c4e5f6a7b8c",
+  "host_name": "node02.example.com",
+  "enabled": true,
+  "automatic_pm_enabled": true,
+  "kdump_detection": true,
+  "dry_run": false,
+  "message": "Power management updated successfully for host 'node02.example.com'."
+}
+```
+
+---
+
+### 195. `ovirt_host_fence_agent_list`
+
+List all out-of-band power management fence agents configured for a hypervisor host (IPMI, iLO, DRAC, Cisco UCS, VMware SOAP, etc.) including agent order, IP address, port, and agent-specific options.
+
+- **Inputs:**
+  - `name_or_id` *(string, required)*: Display name or UUID of the hypervisor host.
+- **Outputs:** `list[FenceAgentInfo]`
+  - `id`: Fence agent UUID.
+  - `type`: Agent type (e.g. `"ipmilan"`, `"drac7"`, `"ilo4"`, `"vmware_soap"`).
+  - `address`: IP address or FQDN of the fence device / BMC.
+  - `username`: Management console login identity.
+  - `order`: Primary (1) or secondary (2) agent priority.
+  - `port`: Management TCP/UDP port number if non-default.
+  - `options`: Additional agent options (e.g. `"slot=node02,ssl_insecure=1"`).
+  - `concurrent`: Whether this agent must be triggered concurrently with others.
+  - `encrypt_options`: Whether options are encrypted.
+
+**Example Output:**
+```json
+[
+  {
+    "id": "e42cfb8a-8c31-4191-8846-fcad77b5dcb0",
+    "type": "ipmilan",
+    "address": "192.0.2.150",
+    "username": "ipmi_admin",
+    "order": 1,
+    "port": 623,
+    "options": "lanplus=1",
+    "concurrent": false,
+    "encrypt_options": false
+  }
+]
+```
+
+---
+
+### 196. `ovirt_host_fence_agent_create`
+
+Add and configure a new out-of-band fence agent for a hypervisor host. Supports standard IPMI, Dell iDRAC, HPE iLO, and VMware SOAP agents.
+
+- **Inputs:**
+  - `name_or_id` *(string, required)*: Display name or UUID of the hypervisor host.
+  - `type` *(string, required)*: Fence agent type (e.g. `'ipmilan'`, `'drac7'`, `'ilo4'`, `'vmware_soap'`).
+  - `address` *(string, required)*: IP address or FQDN of the BMC or management controller.
+  - `username` *(string, required)*: Authentication username.
+  - `password` *(string, required)*: Authentication password.
+  - `order` *(integer, optional, default: 1)*: Priority order (1 for primary, 2 for secondary).
+  - `port` *(integer, optional)*: Management port number (e.g. 623 for IPMI).
+  - `options` *(string, optional)*: Comma-separated agent options (e.g. `'slot=node02,ssl_insecure=1'`).
+  - `concurrent` *(bool, optional, default: false)*: Whether agent acts concurrently.
+  - `encrypt_options` *(bool, optional, default: false)*: Encrypt agent options in database.
+  - `dry_run` *(bool, optional, default: false)*: Simulates agent creation without persisting to engine.
+- **Outputs (`FenceAgentResult`):**
+  - Operation success, agent ID, host ID, host name, action (`"create"`), and confirmation message.
+
+**Example Output:**
+```json
+{
+  "success": true,
+  "action": "create",
+  "agent_id": "e42cfb8a-8c31-4191-8846-fcad77b5dcb0",
+  "host_id": "7a3f4e21-0b89-4d8b-b1a3-2c4e5f6a7b8c",
+  "host_name": "node02.example.com",
+  "dry_run": false,
+  "message": "Fence agent 'e42cfb8a-8c31-4191-8846-fcad77b5dcb0' of type 'ipmilan' created successfully for host 'node02.example.com'."
+}
+```
+
+---
+
+### 197. `ovirt_host_fence_agent_delete`
+
+Delete an existing out-of-band fence agent from a hypervisor host.
+
+- **Enterprise Safety Matrix:**
+  - Destructive action in Safe Mode requiring explicit `confirm=True` or `dry_run=True`.
+- **Inputs:**
+  - `name_or_id` *(string, required)*: Display name or UUID of the hypervisor host.
+  - `agent_id` *(string, required)*: UUID of the fence agent to remove.
+  - `confirm` *(bool, optional, default: false)*: Explicit confirmation flag required in Safe Mode.
+  - `dry_run` *(bool, optional, default: false)*: Simulates agent deletion without modifying host configuration.
+- **Outputs (`FenceAgentResult`):**
+  - Operation success, agent ID, host ID, host name, action (`"delete"`), and confirmation message.
+
+**Example Output:**
+```json
+{
+  "success": true,
+  "action": "delete",
+  "agent_id": "e42cfb8a-8c31-4191-8846-fcad77b5dcb0",
+  "host_id": "7a3f4e21-0b89-4d8b-b1a3-2c4e5f6a7b8c",
+  "host_name": "node02.example.com",
+  "dry_run": false,
+  "message": "Fence agent 'e42cfb8a-8c31-4191-8846-fcad77b5dcb0' deleted successfully from host 'node02.example.com'."
+}
+```
+
 
 
 

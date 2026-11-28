@@ -25,6 +25,7 @@ from ovirt_mcp.tools.disks import (
     move_disk_tool,
     resize_disk_tool,
     sparsify_disk_tool,
+    update_disk_tool,
 )
 
 
@@ -731,3 +732,103 @@ def test_sparsify_disk_cow_format_guard() -> None:
         pytest.raises(OvirtValidationError, match="disk format is 'cow'"),
     ):
         sparsify_disk_tool("cow_disk", wait=False)
+
+
+def test_update_disk_tool_success() -> None:
+    mock_client = MagicMock()
+    mock_disk = MagicMock(id="disk-uuid-1", name="my_disk")
+    mock_disk.status.value = "ok"
+    mock_client.find_resource_by_id_or_name.return_value = mock_disk
+    mock_disks_svc = mock_client.get_connection().system_service().disks_service()
+    mock_disk_svc = mock_disks_svc.disk_service.return_value
+
+    with (
+        patch("ovirt_mcp.tools.disks.get_client", return_value=mock_client),
+        patch("ovirt_mcp.tools.disks.get_disk_tool") as mock_get_disk,
+    ):
+        mock_get_disk.return_value = DiskDetail(
+            id="disk-uuid-1",
+            name="new_alias",
+            status="ok",
+            provisioned_size_gb=10.0,
+            actual_size_gb=1.0,
+            disk_format="cow",
+            storage_domain_id="sd-1",
+            storage_domain_name="data",
+            shareable=True,
+            read_only=False,
+            wipe_after_delete=True,
+        )
+        res = update_disk_tool(
+            "my_disk",
+            alias="new_alias",
+            description="updated disk",
+            wipe_after_delete=True,
+            shareable=True,
+            read_only=False,
+        )
+        assert res.name == "new_alias"
+        assert res.shareable is True
+        mock_disk_svc.update.assert_called_once()
+        called_spec = mock_disk_svc.update.call_args[0][0]
+        assert called_spec.alias == "new_alias"
+        assert called_spec.description == "updated disk"
+        assert called_spec.wipe_after_delete is True
+        assert called_spec.shareable is True
+        assert called_spec.read_only is False
+
+
+def test_update_disk_tool_no_fields() -> None:
+    mock_client = MagicMock()
+    mock_disk = MagicMock(id="disk-uuid-1")
+    mock_disk.name = "my_disk"
+    mock_disk.status.value = "ok"
+    mock_client.find_resource_by_id_or_name.return_value = mock_disk
+
+    with (
+        patch("ovirt_mcp.tools.disks.get_client", return_value=mock_client),
+        pytest.raises(OvirtValidationError, match="At least one disk attribute"),
+    ):
+        update_disk_tool("my_disk")
+
+
+def test_update_disk_tool_dry_run() -> None:
+    mock_client = MagicMock()
+    mock_disk = MagicMock(id="disk-uuid-1")
+    mock_disk.name = "my_disk"
+    mock_disk.status.value = "ok"
+    mock_client.find_resource_by_id_or_name.return_value = mock_disk
+    mock_disks_svc = mock_client.get_connection().system_service().disks_service()
+    mock_disk_svc = mock_disks_svc.disk_service.return_value
+
+    with (
+        patch("ovirt_mcp.tools.disks.get_client", return_value=mock_client),
+        patch("ovirt_mcp.tools.disks.get_disk_tool") as mock_get_disk,
+    ):
+        mock_get_disk.return_value = DiskDetail(
+            id="disk-uuid-1",
+            name="my_disk",
+            status="ok",
+            provisioned_size_gb=10.0,
+            actual_size_gb=1.0,
+            disk_format="cow",
+            storage_domain_id="sd-1",
+            storage_domain_name="data",
+        )
+        res = update_disk_tool("my_disk", alias="dry_alias", dry_run=True)
+        assert res.id == "disk-uuid-1"
+        mock_disk_svc.update.assert_not_called()
+
+
+def test_update_disk_tool_status_guard_locked() -> None:
+    mock_client = MagicMock()
+    mock_disk = MagicMock(id="disk-uuid-1")
+    mock_disk.name = "locked_disk"
+    mock_disk.status.value = "locked"
+    mock_client.find_resource_by_id_or_name.return_value = mock_disk
+
+    with (
+        patch("ovirt_mcp.tools.disks.get_client", return_value=mock_client),
+        pytest.raises(OvirtValidationError, match=r"Current status is 'locked'.*states: 'ok'"),
+    ):
+        update_disk_tool("locked_disk", alias="new_name")

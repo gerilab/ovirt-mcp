@@ -1,5 +1,7 @@
 """Pydantic data models for oVirt / OLVM Hypervisor Host infrastructure."""
 
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 
@@ -408,5 +410,84 @@ class HostDeleteResult(BaseModel):
     dry_run: bool = Field(
         default=False,
         description="Whether this action was simulated in dry_run mode without execution.",
+    )
+    message: str = Field(description="Human-readable outcome description.")
+
+
+class FenceAgentInfo(BaseModel):
+    """Configuration and telemetry of a fence agent associated with a hypervisor host."""
+
+    id: str = Field(description="UUID of the fence agent.")
+    host_id: str = Field(description="UUID of the parent hypervisor host.")
+    order: int | None = Field(
+        default=None, description="Execution priority order (1 = primary, 2 = secondary)."
+    )
+    type: str | None = Field(
+        default=None,
+        description="Fence agent type (e.g. 'ipmilan', 'drac7', 'ilo4', 'apc').",
+    )
+    address: str | None = Field(
+        default=None,
+        description="IP address or FQDN of the management controller / BMC.",
+    )
+    username: str | None = Field(
+        default=None, description="Username for BMC / IPMI authentication."
+    )
+    port: int | None = Field(default=None, description="Management port (e.g. 623 for IPMI).")
+    options: str | None = Field(
+        default=None, description="Custom options string (e.g. 'lanplus=1', 'slot=7')."
+    )
+    concurrent: bool | None = Field(
+        default=None,
+        description="Whether this agent can be executed concurrently with others.",
+    )
+    encrypt_options: bool | None = Field(
+        default=None, description="Whether agent options should be encrypted."
+    )
+
+
+class FenceAgentResult(BaseModel):
+    """Result of creating, modifying, or deleting a fence agent on a hypervisor host."""
+
+    success: bool = Field(description="Whether the fence agent operation succeeded.")
+    action: str = Field(description="Action executed: 'create', 'update', or 'delete'.")
+    host_id: str = Field(description="UUID of the parent hypervisor host.")
+    agent_id: str | None = Field(default=None, description="UUID of the affected fence agent.")
+    agent_type: str | None = Field(default=None, description="Type of the fence agent.")
+    dry_run: bool = Field(
+        default=False, description="Whether this action was simulated in dry_run mode."
+    )
+    message: str = Field(description="Human-readable outcome description.")
+
+
+class HostFenceTestResult(BaseModel):
+    """Result of querying or testing out-of-band power management / fence connectivity."""
+
+    success: bool = Field(description="Whether the power management status probe succeeded.")
+    host_id: str = Field(description="UUID of the hypervisor host.")
+    host_name: str = Field(description="Display name / FQDN of the host.")
+    power_status: str | None = Field(
+        default=None,
+        description="Power state reported by fence agent ('on', 'off', or 'unknown').",
+    )
+    message: str = Field(description="Human-readable status or diagnostic error message.")
+    details: dict[str, Any] = Field(
+        default_factory=dict, description="Diagnostic details or error logs."
+    )
+
+
+class HostPowerManagementResult(BaseModel):
+    """Result of updating host power management configuration."""
+
+    success: bool = Field(description="Whether the configuration update succeeded.")
+    host_id: str = Field(description="UUID of the hypervisor host.")
+    host_name: str = Field(description="Display name / FQDN of the host.")
+    enabled: bool = Field(description="Whether power management is enabled.")
+    automatic_pm_enabled: bool = Field(
+        description="Whether engine automatic power management is enabled."
+    )
+    kdump_detection: bool = Field(description="Whether kdump detection is enabled.")
+    dry_run: bool = Field(
+        default=False, description="Whether this action was simulated in dry_run mode."
     )
     message: str = Field(description="Human-readable outcome description.")

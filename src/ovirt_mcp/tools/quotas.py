@@ -126,17 +126,39 @@ def get_quota_tool(name_or_id: str, data_center: str | None = None) -> QuotaDeta
         )
 
     q_svc = dcs_svc.data_center_service(parent_dc.id).quotas_service().quota_service(found_quota.id)
+    sys_svc = conn.system_service()
+
+    # Pre-fetch cluster and storage domain name maps to resolve shallow references
+    clusters_map: dict[str, str] = {}
+    try:
+        for c in sys_svc.clusters_service().list():
+            if getattr(c, "id", None) and getattr(c, "name", None):
+                clusters_map[str(c.id)] = str(c.name)
+    except Exception:
+        pass
+
+    sds_map: dict[str, str] = {}
+    try:
+        for sd in sys_svc.storage_domains_service().list():
+            if getattr(sd, "id", None) and getattr(sd, "name", None):
+                sds_map[str(sd.id)] = str(sd.name)
+    except Exception:
+        pass
 
     # Cluster limits
     cl_limits: list[QuotaClusterLimit] = []
     try:
         raw_cls = q_svc.quota_cluster_limits_service().list()
         for cl in raw_cls:
-            cl_id = str(cl.cluster.id) if hasattr(cl, "cluster") and cl.cluster else None
+            cl_id = (
+                str(cl.cluster.id)
+                if hasattr(cl, "cluster") and cl.cluster and getattr(cl.cluster, "id", None)
+                else None
+            )
             cl_name = (
                 str(cl.cluster.name)
-                if hasattr(cl, "cluster") and cl.cluster and hasattr(cl.cluster, "name")
-                else None
+                if hasattr(cl, "cluster") and cl.cluster and getattr(cl.cluster, "name", None)
+                else (clusters_map.get(cl_id) if cl_id else None)
             )
             vcpu = getattr(cl, "vcpu_limit", None)
             mem_raw = getattr(cl, "memory_limit", None)
@@ -160,15 +182,17 @@ def get_quota_tool(name_or_id: str, data_center: str | None = None) -> QuotaDeta
         for sl in raw_sls:
             sd_id = (
                 str(sl.storage_domain.id)
-                if hasattr(sl, "storage_domain") and sl.storage_domain
+                if hasattr(sl, "storage_domain")
+                and sl.storage_domain
+                and getattr(sl.storage_domain, "id", None)
                 else None
             )
             sd_name = (
                 str(sl.storage_domain.name)
                 if hasattr(sl, "storage_domain")
                 and sl.storage_domain
-                and hasattr(sl.storage_domain, "name")
-                else None
+                and getattr(sl.storage_domain, "name", None)
+                else (sds_map.get(sd_id) if sd_id else None)
             )
             lim_raw = getattr(sl, "limit", None)
             lim_gb = float(lim_raw) if lim_raw is not None else None

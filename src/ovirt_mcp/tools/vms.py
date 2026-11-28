@@ -1351,6 +1351,18 @@ def start_vm_tool(
             message=f"VM '{vm_name}' is already up.",
         )
 
+    if prev_status in ("powering_up", "wait_for_launch") and not wait:
+        audit_log("start_vm", vm_name, {"vm_id": vm_id, "skipped": True}, "SUCCESS")
+        return VmLifecycleResult(
+            success=True,
+            action="start",
+            vm_id=vm_id,
+            vm_name=vm_name,
+            previous_status=prev_status,
+            current_status=prev_status,
+            message=f"VM '{vm_name}' is currently {prev_status}.",
+        )
+
     if dry_run:
         audit_log("start_vm", vm_name, {"vm_id": vm_id, "dry_run": True}, "SUCCESS")
         return VmLifecycleResult(
@@ -1405,14 +1417,19 @@ def start_vm_tool(
             else:
                 start_kwargs["use_cloud_init"] = True
 
-    try:
-        vm_service.start(**start_kwargs)
-    except Exception as exc:
-        audit_log("start_vm", vm_name, {"vm_id": vm_id, "error": str(exc)}, "FAILED")
-        raise OvirtMCPError(
-            f"Failed to start VM '{vm_name}': {exc}",
-            details={"vm_id": vm_id, "error": str(exc)},
-        ) from exc
+    if prev_status not in ("powering_up", "wait_for_launch"):
+        try:
+            vm_service.start(**start_kwargs)
+        except Exception as exc:
+            err_msg = str(exc).lower()
+            if ("powering up" in err_msg or "already running" in err_msg) and wait:
+                logger.info("VM '%s' is already starting; waiting for target status.", vm_name)
+            else:
+                audit_log("start_vm", vm_name, {"vm_id": vm_id, "error": str(exc)}, "FAILED")
+                raise OvirtMCPError(
+                    f"Failed to start VM '{vm_name}': {exc}",
+                    details={"vm_id": vm_id, "error": str(exc)},
+                ) from exc
 
     current_status = "powering_up"
 
@@ -1525,6 +1542,18 @@ def stop_vm_tool(
             message=f"VM '{vm_name}' is already down.",
         )
 
+    if prev_status in ("powering_down",) and not wait:
+        return VmLifecycleResult(
+            success=True,
+            action=action_type,
+            vm_id=vm_id,
+            vm_name=vm_name,
+            previous_status=prev_status,
+            current_status=prev_status,
+            graceful=graceful,
+            message=f"VM '{vm_name}' is currently powering down.",
+        )
+
     if dry_run:
         audit_log(f"{action_type}_vm", vm_name, {"vm_id": vm_id, "dry_run": True}, "SUCCESS")
         return VmLifecycleResult(
@@ -1553,17 +1582,28 @@ def stop_vm_tool(
             details={"vm_id": vm_id, "current_status": prev_status},
         )
 
-    try:
-        if graceful:
-            vm_service.shutdown(force=force)
-        else:
-            vm_service.stop(force=force)
-    except Exception as exc:
-        audit_log(f"{action_type}_vm", vm_name, {"vm_id": vm_id, "error": str(exc)}, "FAILED")
-        raise OvirtMCPError(
-            f"Failed to {action_type} VM '{vm_name}': {exc}",
-            details={"vm_id": vm_id, "error": str(exc)},
-        ) from exc
+    if prev_status != "powering_down":
+        try:
+            if graceful:
+                vm_service.shutdown(force=force)
+            else:
+                vm_service.stop(force=force)
+        except Exception as exc:
+            err_msg = str(exc).lower()
+            if (
+                "powering down" in err_msg
+                or "being shut down" in err_msg
+                or "already down" in err_msg
+            ) and wait:
+                logger.info("VM '%s' is already powering down; waiting for target status.", vm_name)
+            else:
+                audit_log(
+                    f"{action_type}_vm", vm_name, {"vm_id": vm_id, "error": str(exc)}, "FAILED"
+                )
+                raise OvirtMCPError(
+                    f"Failed to {action_type} VM '{vm_name}': {exc}",
+                    details={"vm_id": vm_id, "error": str(exc)},
+                ) from exc
 
     current_status = "powering_down"
 
@@ -2861,11 +2901,13 @@ def migrate_vm_tool(
     # Resolve target host (if specified)
     target_host_obj = None
     target_host_name: str | None = None
+    target_host_id: str | None = None
     if target_host:
         target_host_obj = client.find_resource_by_id_or_name(
             system_service.hosts_service(), target_host, "host"
         )
         target_host_name = str(target_host_obj.name)
+        target_host_id = str(target_host_obj.id)
         if source_host_name and target_host_name == source_host_name:
             raise OvirtValidationError(
                 f"VM '{vm_name}' is already running on target host '{target_host_name}'.",
@@ -2905,11 +2947,18 @@ def migrate_vm_tool(
     try:
         vm_service.migrate(host=host_spec, force=force)
     except Exception as exc:
-        audit_log("migrate_vm", vm_name, {"vm_id": vm_id, "error": str(exc)}, "FAILED")
-        raise OvirtMCPError(
-            f"Failed to initiate migration for VM '{vm_name}': {exc}",
-            details={"vm_id": vm_id, "error": str(exc)},
-        ) from exc
+        err_msg = str(exc).lower()
+        if "is being migrated" in err_msg and wait:
+            logger.info(
+                "VM '%s' is already in active migration (triggered by engine scheduler); waiting for completion.",
+                vm_name,
+            )
+        else:
+            audit_log("migrate_vm", vm_name, {"vm_id": vm_id, "error": str(exc)}, "FAILED")
+            raise OvirtMCPError(
+                f"Failed to initiate migration for VM '{vm_name}': {exc}",
+                details={"vm_id": vm_id, "error": str(exc)},
+            ) from exc
 
     status_after = "migrating"
 
@@ -2925,11 +2974,29 @@ def migrate_vm_tool(
                 if ref_status == "up":
                     # Check host changed or reached target
                     ref_host = getattr(refreshed, "host", None)
+                    ref_host_id = getattr(ref_host, "id", None) if ref_host else None
                     ref_host_name = getattr(ref_host, "name", None) if ref_host else None
-                    if not target_host_name or ref_host_name == target_host_name:
+
+                    # In oVirt REST API, refreshed.host is a shallow reference containing only id
+                    matched_target = False
+                    if not target_host_id:
+                        # Target host was omitted (engine chose): any UP host is accepted once migrated
+                        matched_target = True
+                        if not target_host_name and ref_host_id:
+                            try:
+                                h_obj = (
+                                    system_service.hosts_service().host_service(ref_host_id).get()
+                                )
+                                target_host_name = getattr(h_obj, "name", None)
+                            except Exception:
+                                pass
+                    elif (ref_host_id and str(ref_host_id) == str(target_host_id)) or (
+                        ref_host_name and str(ref_host_name) == str(target_host_name)
+                    ):
+                        matched_target = True
+
+                    if matched_target:
                         status_after = "up"
-                        if not target_host_name and ref_host_name:
-                            target_host_name = ref_host_name
                         break
             except Exception as poll_exc:
                 logger.debug("Transient poll error during migration wait: %s", poll_exc)

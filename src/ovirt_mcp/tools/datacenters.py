@@ -448,3 +448,107 @@ def delete_datacenter_tool(
         dry_run=False,
         message=f"Data Center '{dc_name}' ({dc_id}) was successfully deleted.",
     )
+
+
+def update_datacenter_tool(
+    name_or_id: str,
+    name: str | None = None,
+    description: str | None = None,
+    comment: str | None = None,
+    compatibility_version: str | None = None,
+    quota_mode: str | None = None,
+    mac_pool_id: str | None = None,
+    dry_run: bool = False,
+) -> DataCenterDetail:
+    """Update settings of an existing Data Center.
+
+    Args:
+        name_or_id: Name or UUID of the Data Center to update.
+        name: Optional new display name for the Data Center.
+        description: Optional updated description text.
+        comment: Optional administrative comment.
+        compatibility_version: Optional compatibility level (e.g. '4.7').
+        quota_mode: Quota enforcement mode ('disabled', 'audit', 'enabled').
+        mac_pool_id: Optional UUID of the default MAC address pool.
+        dry_run: If True, validates parameters without applying changes.
+
+    Returns:
+        Updated DataCenterDetail representation.
+    """
+    require_mutation_allowed("update_datacenter")
+
+    client = get_client()
+    conn = client.get_connection()
+    dcs_service = conn.system_service().data_centers_service()
+
+    dc = client.find_resource_by_id_or_name(dcs_service, name_or_id, "data center")
+    if not dc:
+        raise OvirtValidationError(f"Data Center '{name_or_id}' not found.")
+
+    dc_id = str(dc.id)
+    dc_name = str(getattr(dc, "name", dc_id))
+
+    dc_kwargs: dict[str, Any] = {}
+    if name is not None:
+        dc_kwargs["name"] = name
+    if description is not None:
+        dc_kwargs["description"] = description
+    if comment is not None:
+        dc_kwargs["comment"] = comment
+    if compatibility_version is not None:
+        parts = compatibility_version.split(".")
+        if len(parts) >= 2:
+            dc_kwargs["version"] = sdk_types.Version(
+                major=int(parts[0]),
+                minor=int(parts[1]),
+            )
+    if quota_mode is not None:
+        qm_map = {
+            "disabled": sdk_types.QuotaModeType.DISABLED,
+            "audit": sdk_types.QuotaModeType.AUDIT,
+            "enabled": sdk_types.QuotaModeType.ENABLED,
+        }
+        if quota_mode.lower() in qm_map:
+            dc_kwargs["quota_mode"] = qm_map[quota_mode.lower()]
+        else:
+            raise OvirtValidationError(
+                f"Invalid quota_mode '{quota_mode}'. Must be one of: 'disabled', 'audit', 'enabled'."
+            )
+    if mac_pool_id is not None:
+        dc_kwargs["mac_pool"] = sdk_types.MacPool(id=mac_pool_id)
+
+    if not dc_kwargs:
+        raise OvirtValidationError(
+            "At least one Data Center attribute must be specified for update."
+        )
+
+    if dry_run:
+        audit_log(
+            "ovirt_datacenter_update",
+            dc_name,
+            {"data_center_id": dc_id, "fields": list(dc_kwargs.keys()), "dry_run": True},
+            "SUCCESS",
+        )
+        return get_datacenter_tool(dc_id)
+
+    dc_service = dcs_service.data_center_service(dc_id)
+    update_obj = sdk_types.DataCenter(**dc_kwargs)
+
+    try:
+        dc_service.update(update_obj)
+        audit_log(
+            "ovirt_datacenter_update",
+            dc_name,
+            {"data_center_id": dc_id, "fields": list(dc_kwargs.keys())},
+            "SUCCESS",
+        )
+    except Exception as exc:
+        audit_log(
+            "ovirt_datacenter_update",
+            dc_name,
+            {"data_center_id": dc_id, "error": str(exc)},
+            "FAILED",
+        )
+        raise OvirtMCPError(f"Failed to update Data Center '{dc_name}': {exc}") from exc
+
+    return get_datacenter_tool(dc_id)

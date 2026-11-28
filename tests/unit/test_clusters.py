@@ -6,11 +6,20 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ovirt_mcp.client.exceptions import OvirtValidationError
-from ovirt_mcp.models.cluster import ClusterDetail, ClusterSummary
+from ovirt_mcp.models.cluster import (
+    ClusterDetail,
+    ClusterSummary,
+    SchedulingPolicyDetail,
+    SchedulingPolicySummary,
+)
 from ovirt_mcp.tools.clusters import (
     get_cluster_tool,
+    get_scheduling_policy_property_specs,
+    get_scheduling_policy_tool,
     list_clusters_tool,
+    list_scheduling_policies_tool,
     update_cluster_tool,
+    validate_scheduling_policy_properties,
 )
 
 
@@ -247,3 +256,184 @@ def test_update_cluster_tool_not_found() -> None:
         pytest.raises(OvirtValidationError, match="not found"),
     ):
         update_cluster_tool(name_or_id="NonExistentCluster", description="test")
+
+
+def test_update_cluster_tool_scheduling_policy_properties() -> None:
+    ctx = _setup_mock_cluster_context()
+
+    with patch("ovirt_mcp.tools.clusters.get_client", return_value=ctx["client"]):
+        res = update_cluster_tool(
+            name_or_id="ProdCluster",
+            scheduling_policy_properties={
+                "HighUtilization": "85",
+                "CpuOverCommitDurationMinutes": "5",
+            },
+            ballooning_enabled=True,
+            ha_reservation=True,
+            ksm_enabled=True,
+            memory_overcommit_percent=120,
+            switch_type="ovs",
+            error_handling="migrate",
+            mac_pool_id="mac-pool-01",
+        )
+
+    assert isinstance(res, ClusterDetail)
+    ctx["cluster_svc"].update.assert_called_once()
+    called_obj = ctx["cluster_svc"].update.call_args[0][0]
+    assert called_obj.ballooning_enabled is True
+    assert called_obj.ha_reservation is True
+    assert called_obj.ksm.enabled is True
+    assert called_obj.memory_policy.over_commit.percent == 120
+    assert len(called_obj.custom_scheduling_policy_properties) == 2
+    prop_names = {p.name for p in called_obj.custom_scheduling_policy_properties}
+    assert "HighUtilization" in prop_names
+    assert "CpuOverCommitDurationMinutes" in prop_names
+
+
+def test_list_scheduling_policies_tool() -> None:
+    mock_client = MagicMock()
+    mock_sp1 = MagicMock(id="sp-1", description="Even balance", locked=False)
+    mock_sp1.name = "evenly_distributed"
+    mock_sp2 = MagicMock(id="sp-2", description="Power save", locked=True)
+    mock_sp2.name = "power_saving"
+    mock_sp_svc = (
+        mock_client.get_connection().system_service().scheduling_policies_service.return_value
+    )
+    mock_sp_svc.list.return_value = [mock_sp1, mock_sp2]
+
+    with patch("ovirt_mcp.tools.clusters.get_client", return_value=mock_client):
+        res = list_scheduling_policies_tool()
+
+    assert len(res) == 2
+    assert isinstance(res[0], SchedulingPolicySummary)
+    assert res[0].name == "evenly_distributed"
+    assert res[1].name == "power_saving"
+    assert res[1].is_locked is True
+
+
+def test_get_scheduling_policy_tool() -> None:
+    mock_client = MagicMock()
+    mock_sp = MagicMock(id="sp-1", description="Even balance", locked=False)
+    mock_sp.name = "evenly_distributed"
+    mock_prop = MagicMock()
+    mock_prop.name = "HighUtilization"
+    mock_prop.value = "80"
+    mock_sp.properties = [mock_prop]
+    mock_sp.filters = []
+    mock_sp.weights = []
+    mock_sp.balances = []
+
+    mock_sp_svc = (
+        mock_client.get_connection().system_service().scheduling_policies_service.return_value
+    )
+    mock_sp_svc.list.return_value = [mock_sp]
+    mock_sp_svc.policy_service.return_value.get.return_value = mock_sp
+
+    with patch("ovirt_mcp.tools.clusters.get_client", return_value=mock_client):
+        res = get_scheduling_policy_tool("evenly_distributed")
+
+    assert isinstance(res, SchedulingPolicyDetail)
+    assert res.id == "sp-1"
+    assert res.name == "evenly_distributed"
+    assert res.properties == {"HighUtilization": "80"}
+    assert "HighUtilization" in res.property_specs
+    assert res.property_specs["VCpuToPhysicalCpuRatio"]["unit"] == "ratio (vCPU / pCPU)"
+
+
+def test_get_scheduling_policy_property_specs() -> None:
+    specs = get_scheduling_policy_property_specs()
+    assert "HighUtilization" in specs
+    assert "LowUtilization" in specs
+    assert "VCpuToPhysicalCpuRatio" in specs
+    assert "CpuOverCommitDurationMinutes" in specs
+    assert specs["HighUtilization"]["unit"] == "percentage"
+    assert specs["VCpuToPhysicalCpuRatio"]["unit"] == "ratio (vCPU / pCPU)"
+
+
+def test_validate_scheduling_policy_properties_valid() -> None:
+    props = {
+        "HighUtilization": "85",
+        "LowUtilization": "20",
+        "CpuOverCommitDurationMinutes": "5",
+        "VCpuToPhysicalCpuRatio": "1.5",
+        "MinFreeMemoryForUnderUtilized": "2048",
+    }
+    result = validate_scheduling_policy_properties(props)
+    assert len(result) == 5
+    res_dict = {p.name: p.value for p in result}
+    assert res_dict["HighUtilization"] == "85"
+    assert res_dict["LowUtilization"] == "20"
+    assert res_dict["VCpuToPhysicalCpuRatio"] == "1.5"
+
+
+def test_validate_scheduling_policy_properties_alias_normalization() -> None:
+    props = {
+        "high_utilization": "75",
+        "low_utilization": "15",
+        "duration_minutes": "3",
+        "vcpu_to_physical_cpu_ratio": "2.0",
+    }
+    result = validate_scheduling_policy_properties(props)
+    res_dict = {p.name: p.value for p in result}
+    assert "HighUtilization" in res_dict
+    assert res_dict["HighUtilization"] == "75"
+    assert "LowUtilization" in res_dict
+    assert res_dict["LowUtilization"] == "15"
+    assert "CpuOverCommitDurationMinutes" in res_dict
+    assert res_dict["CpuOverCommitDurationMinutes"] == "3"
+    assert "VCpuToPhysicalCpuRatio" in res_dict
+    assert res_dict["VCpuToPhysicalCpuRatio"] == "2.0"
+
+
+def test_validate_scheduling_policy_properties_invalid_high_utilization() -> None:
+    with pytest.raises(
+        OvirtValidationError,
+        match=r"HighUtilization must be an integer CPU percentage between 50 and 99%",
+    ):
+        validate_scheduling_policy_properties({"HighUtilization": "40"})
+
+    with pytest.raises(
+        OvirtValidationError,
+        match=r"HighUtilization must be an integer CPU percentage between 50 and 99%",
+    ):
+        validate_scheduling_policy_properties({"HighUtilization": "100"})
+
+
+def test_validate_scheduling_policy_properties_invalid_low_utilization() -> None:
+    with pytest.raises(
+        OvirtValidationError,
+        match=r"LowUtilization must be an integer CPU percentage between 0 and 49%",
+    ):
+        validate_scheduling_policy_properties({"LowUtilization": "55"})
+
+
+def test_validate_scheduling_policy_properties_disjoint_ranges() -> None:
+    # LowUtilization must be 0-49, HighUtilization must be 50-99
+    with pytest.raises(
+        OvirtValidationError,
+        match=r"LowUtilization must be an integer CPU percentage between 0 and 49%",
+    ):
+        validate_scheduling_policy_properties({"LowUtilization": "50"})
+
+    # Valid boundary cases: LowUtilization=49, HighUtilization=50
+    result = validate_scheduling_policy_properties(
+        {"LowUtilization": "49", "HighUtilization": "50"}
+    )
+    res_dict = {p.name: p.value for p in result}
+    assert res_dict["LowUtilization"] == "49"
+    assert res_dict["HighUtilization"] == "50"
+
+
+def test_validate_scheduling_policy_properties_invalid_vcpu_ratio() -> None:
+    with pytest.raises(
+        OvirtValidationError, match=r"VCpuToPhysicalCpuRatio is a decimal ratio.*NOT a percentage"
+    ):
+        validate_scheduling_policy_properties({"VCpuToPhysicalCpuRatio": "150"})
+
+
+def test_validate_scheduling_policy_properties_invalid_duration() -> None:
+    with pytest.raises(
+        OvirtValidationError,
+        match=r"CpuOverCommitDurationMinutes must be a positive integer in minutes",
+    ):
+        validate_scheduling_policy_properties({"CpuOverCommitDurationMinutes": "0"})

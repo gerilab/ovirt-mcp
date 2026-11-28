@@ -171,6 +171,8 @@ SERVICE_ACTION_MAPPINGS: dict[type, dict[str, str]] = {
         "setup_networks": "ovirt_host_network_sync",
         "remove": "ovirt_host_delete",
         "update": "ovirt_host_update",
+        "approve": "ovirt_host_approve",
+        "copy_host_networks": "ovirt_host_copy_networks",
     },
     sdk_services.StorageDomainService: {
         "remove": "ovirt_storage_domain_delete",
@@ -184,6 +186,7 @@ SERVICE_ACTION_MAPPINGS: dict[type, dict[str, str]] = {
         "sync_all_networks": "ovirt_cluster_sync_all_networks",
         "reset_emulated_machine": "ovirt_cluster_reset_emulated_machine",
         "remove": "ovirt_cluster_delete",
+        "upgrade": "ovirt_cluster_upgrade",
     },
     sdk_services.DiskService: {
         "move": "ovirt_disk_move",
@@ -192,6 +195,9 @@ SERVICE_ACTION_MAPPINGS: dict[type, dict[str, str]] = {
         "reduce": "ovirt_disk_reduce",
         "export": "ovirt_disk_export",
         "remove": "ovirt_disk_delete",
+        "update": "ovirt_disk_update",
+        "convert": "ovirt_disk_convert",
+        "refresh_lun": "ovirt_disk_lun_refresh",
     },
     sdk_services.TemplateService: {
         "export": "ovirt_template_export",
@@ -201,6 +207,7 @@ SERVICE_ACTION_MAPPINGS: dict[type, dict[str, str]] = {
     sdk_services.DataCenterService: {
         "clean_finished_tasks": "ovirt_datacenter_clean_finished_tasks",
         "remove": "ovirt_datacenter_delete",
+        "update": "ovirt_datacenter_update",
     },
     sdk_services.NetworkService: {
         "update": "ovirt_network_update",

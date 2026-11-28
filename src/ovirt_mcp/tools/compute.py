@@ -25,24 +25,38 @@ logger = logging.getLogger("ovirt_mcp.tools.compute")
 
 def update_vm_tool(
     name_or_id: str,
+    name: str | None = None,
+    description: str | None = None,
+    comment: str | None = None,
     memory_mb: int | None = None,
+    memory_guaranteed_mb: int | None = None,
+    memory_max_mb: int | None = None,
     cpu_cores: int | None = None,
     cpu_sockets: int | None = None,
     cpu_threads: int | None = None,
-    description: str | None = None,
+    custom_cpu_model: str | None = None,
     ha_enabled: bool | None = None,
+    delete_protected: bool | None = None,
+    cluster: str | None = None,
     confirm: bool = False,
 ) -> VmUpdateResult:
-    """Update virtual machine compute resources, CPU topology, RAM, description, or HA.
+    """Update virtual machine compute resources, CPU topology, RAM, description, HA, or cluster assignment.
 
     Args:
         name_or_id: Display name or UUID of the virtual machine.
+        name: Optional new display name for the virtual machine.
+        description: New description for the VM.
+        comment: Optional administrative comment.
         memory_mb: New RAM memory allocation in megabytes.
+        memory_guaranteed_mb: Minimum guaranteed physical RAM allocation in megabytes (ballooning floor).
+        memory_max_mb: Maximum physical RAM allocation ceiling in megabytes (memory hotplug limit).
         cpu_cores: Number of CPU cores per socket.
         cpu_sockets: Number of CPU sockets.
         cpu_threads: Number of threads per CPU core.
-        description: New description or comment for the VM.
+        custom_cpu_model: Custom CPU model name override.
         ha_enabled: Enable or disable High Availability failover for this VM.
+        delete_protected: Enable or disable protection against accidental VM deletion.
+        cluster: Target cluster name or UUID to migrate/move the VM to (requires VM to be down).
         confirm: Confirmation flag required in Safe Mode when modifying compute hardware.
 
     Returns:
@@ -68,10 +82,53 @@ def update_vm_tool(
     # Build update kwargs
     update_kwargs: dict[str, Any] = {}
 
+    if name is not None:
+        update_kwargs["name"] = name
+    if description is not None:
+        update_kwargs["description"] = description
+    if comment is not None:
+        update_kwargs["comment"] = comment
+    if delete_protected is not None:
+        update_kwargs["delete_protected"] = bool(delete_protected)
+    if custom_cpu_model is not None:
+        update_kwargs["custom_cpu_model"] = custom_cpu_model
+
     if memory_mb is not None:
         if memory_mb <= 0:
             raise OvirtValidationError(f"Memory must be greater than 0 MB, got {memory_mb}.")
         update_kwargs["memory"] = memory_mb * (1024**2)
+
+    raw_vm_mem = getattr(vm, "memory", None)
+    current_mem_mb = int(raw_vm_mem / (1024**2)) if isinstance(raw_vm_mem, (int, float)) else None
+    effective_mem_mb = memory_mb or current_mem_mb
+
+    mem_policy_kwargs: dict[str, Any] = {}
+    if memory_guaranteed_mb is not None:
+        if memory_guaranteed_mb <= 0:
+            raise OvirtValidationError("Guaranteed memory must be greater than 0 MB.")
+        if (
+            effective_mem_mb is not None
+            and effective_mem_mb > 0
+            and memory_guaranteed_mb > effective_mem_mb
+        ):
+            raise OvirtValidationError(
+                f"Guaranteed memory ({memory_guaranteed_mb} MB) cannot exceed assigned VM memory ({effective_mem_mb} MB)."
+            )
+        mem_policy_kwargs["guaranteed"] = memory_guaranteed_mb * (1024**2)
+    if memory_max_mb is not None:
+        if memory_max_mb <= 0:
+            raise OvirtValidationError("Max memory must be greater than 0 MB.")
+        if (
+            effective_mem_mb is not None
+            and effective_mem_mb > 0
+            and memory_max_mb < effective_mem_mb
+        ):
+            raise OvirtValidationError(
+                f"Max memory ({memory_max_mb} MB) cannot be less than assigned VM memory ({effective_mem_mb} MB)."
+            )
+        mem_policy_kwargs["max"] = memory_max_mb * (1024**2)
+    if mem_policy_kwargs:
+        update_kwargs["memory_policy"] = sdk_types.MemoryPolicy(**mem_policy_kwargs)
 
     # CPU topology
     has_cpu_change = any(p is not None for p in (cpu_cores, cpu_sockets, cpu_threads))
@@ -96,6 +153,12 @@ def update_vm_tool(
         if final_cores <= 0 or final_sockets <= 0 or final_threads <= 0:
             raise OvirtValidationError("CPU cores, sockets, and threads must be positive integers.")
 
+        total_vcpus = final_cores * final_sockets * final_threads
+        if total_vcpus > 512:
+            raise OvirtValidationError(
+                f"Total vCPUs ({total_vcpus}) exceeds the maximum supported topology limit of 512 vCPUs."
+            )
+
         update_kwargs["cpu"] = sdk_types.Cpu(
             topology=sdk_types.CpuTopology(
                 cores=final_cores,
@@ -104,11 +167,18 @@ def update_vm_tool(
             )
         )
 
-    if description is not None:
-        update_kwargs["description"] = description
-
     if ha_enabled is not None:
         update_kwargs["high_availability"] = sdk_types.HighAvailability(enabled=ha_enabled)
+
+    target_cluster_name = None
+    if cluster is not None:
+        require_vm_status(
+            vm_name, getattr(vm, "status", None), ("down",), action_name="update_vm_cluster"
+        )
+        cl_service = conn.system_service().clusters_service()
+        cl_obj = client.find_resource_by_id_or_name(cl_service, cluster, "cluster")
+        update_kwargs["cluster"] = sdk_types.Cluster(id=str(cl_obj.id))
+        target_cluster_name = str(getattr(cl_obj, "name", cl_obj.id))
 
     if not update_kwargs:
         raise OvirtValidationError("No resource parameters were provided to update.")
@@ -132,7 +202,13 @@ def update_vm_tool(
     audit_log(
         "update_vm",
         vm_name,
-        {"vm_id": vm_id, "memory_mb": memory_mb, "cpu_cores": cpu_cores, "ha_enabled": ha_enabled},
+        {
+            "vm_id": vm_id,
+            "memory_mb": memory_mb,
+            "cpu_cores": cpu_cores,
+            "ha_enabled": ha_enabled,
+            "cluster": target_cluster_name,
+        },
         "SUCCESS",
     )
 
@@ -143,18 +219,30 @@ def update_vm_tool(
     up_topo = getattr(up_cpu, "topology", None) if up_cpu else None
     up_cores = getattr(up_topo, "cores", cpu_cores) if up_topo else cpu_cores
     up_sockets = getattr(up_topo, "sockets", cpu_sockets) if up_topo else cpu_sockets
-    up_ha = getattr(getattr(updated, "high_availability", None), "enabled", ha_enabled)
+    raw_ha = getattr(getattr(updated, "high_availability", None), "enabled", None)
+    up_ha = bool(raw_ha) if isinstance(raw_ha, bool) else ha_enabled
+    raw_del_prot = getattr(updated, "delete_protected", None)
+    up_del_prot = bool(raw_del_prot) if isinstance(raw_del_prot, bool) else delete_protected
+    raw_name = getattr(updated, "name", None)
+    up_name = str(raw_name) if isinstance(raw_name, str) else str(name or vm_name)
+    raw_desc = getattr(updated, "description", None)
+    up_desc = str(raw_desc) if isinstance(raw_desc, str) else description
+    raw_comment = getattr(updated, "comment", None)
+    up_comment = str(raw_comment) if isinstance(raw_comment, str) else comment
 
     return VmUpdateResult(
         success=True,
         vm_id=vm_id,
-        vm_name=vm_name,
+        vm_name=up_name,
         memory_mb=up_mem_mb,
         cpu_cores=up_cores,
         cpu_sockets=up_sockets,
         ha_enabled=up_ha,
-        description=description,
-        message=f"Virtual machine '{vm_name}' successfully updated.",
+        description=up_desc,
+        comment=up_comment,
+        delete_protected=up_del_prot,
+        cluster=target_cluster_name,
+        message=f"Virtual machine '{up_name}' successfully updated.",
     )
 
 

@@ -13,11 +13,14 @@ from ovirt_mcp.client.exceptions import (
     OvirtValidationError,
 )
 from ovirt_mcp.models.host import (
+    FenceAgentInfo,
+    FenceAgentResult,
     HostCreateResult,
     HostDeleteResult,
     HostDetail,
     HostDeviceInfo,
     HostEvent,
+    HostFenceTestResult,
     HostHardwareInfo,
     HostInstallResult,
     HostLifecycleResult,
@@ -27,6 +30,7 @@ from ovirt_mcp.models.host import (
     HostNumaNodeInfo,
     HostOSInfo,
     HostPowerManagement,
+    HostPowerManagementResult,
     HostStats,
     HostSummary,
     HostUpgradeCheckResult,
@@ -597,12 +601,26 @@ def maintenance_host_tool(
             message=f"Host '{h_name}' is already in maintenance mode.",
         )
 
-    require_host_status(
-        h_name,
-        prev_status,
-        allowed_statuses=("up", "non_operational", "error"),
-        action_name="maintenance_host",
-    )
+    if prev_status == "preparing_for_maintenance" and not wait:
+        return HostLifecycleResult(
+            success=True,
+            action="maintenance",
+            host_id=h_id,
+            host_name=h_name,
+            previous_status=prev_status,
+            current_status="preparing_for_maintenance",
+            active_vms_count=0,
+            dry_run=dry_run,
+            message=f"Host '{h_name}' is currently preparing for maintenance (evacuating VMs).",
+        )
+
+    if prev_status != "preparing_for_maintenance":
+        require_host_status(
+            h_name,
+            prev_status,
+            allowed_statuses=("up", "non_operational", "error"),
+            action_name="maintenance_host",
+        )
 
     # Pre-condition: Check for pinned VMs that cannot migrate
     pinned_vms = _get_pinned_vms_on_host(system_service, h_name, h_id)
@@ -656,19 +674,27 @@ def maintenance_host_tool(
         )
 
     host_service = hosts_service.host_service(h_id)
-    try:
-        host_service.deactivate()
-    except Exception as exc:
-        audit_log(
-            "maintenance_host",
-            h_name,
-            {"host_id": h_id, "error": str(exc)},
-            "FAILED",
-        )
-        raise OvirtMCPError(
-            f"Failed to put host '{h_name}' into maintenance mode: {exc}",
-            details={"host_id": h_id, "error": str(exc)},
-        ) from exc
+    if prev_status != "preparing_for_maintenance":
+        try:
+            host_service.deactivate()
+        except Exception as exc:
+            err_msg = str(exc).lower()
+            if "preparing for maintenance" in err_msg and wait:
+                logger.info(
+                    "Host '%s' is already preparing for maintenance; waiting for evacuation to complete.",
+                    h_name,
+                )
+            else:
+                audit_log(
+                    "maintenance_host",
+                    h_name,
+                    {"host_id": h_id, "error": str(exc)},
+                    "FAILED",
+                )
+                raise OvirtMCPError(
+                    f"Failed to put host '{h_name}' into maintenance mode: {exc}",
+                    details={"host_id": h_id, "error": str(exc)},
+                ) from exc
 
     curr_status = "preparing_for_maintenance"
     active_count = 0
@@ -761,12 +787,26 @@ def activate_host_tool(
             message=f"Host '{h_name}' is already active ('up').",
         )
 
-    require_host_status(
-        h_name,
-        prev_status,
-        allowed_statuses=("maintenance", "non_operational", "unassigned", "down"),
-        action_name="activate_host",
-    )
+    if prev_status == "activating" and not wait:
+        return HostLifecycleResult(
+            success=True,
+            action="activate",
+            host_id=h_id,
+            host_name=h_name,
+            previous_status=prev_status,
+            current_status="activating",
+            active_vms_count=0,
+            dry_run=dry_run,
+            message=f"Host '{h_name}' is currently activating.",
+        )
+
+    if prev_status != "activating":
+        require_host_status(
+            h_name,
+            prev_status,
+            allowed_statuses=("maintenance", "non_operational", "unassigned", "down"),
+            action_name="activate_host",
+        )
 
     if dry_run:
         audit_log("activate_host", h_name, {"host_id": h_id, "dry_run": True}, "SUCCESS")
@@ -783,19 +823,24 @@ def activate_host_tool(
         )
 
     host_service = hosts_service.host_service(h_id)
-    try:
-        host_service.activate()
-    except Exception as exc:
-        audit_log(
-            "activate_host",
-            h_name,
-            {"host_id": h_id, "error": str(exc)},
-            "FAILED",
-        )
-        raise OvirtMCPError(
-            f"Failed to activate host '{h_name}': {exc}",
-            details={"host_id": h_id, "error": str(exc)},
-        ) from exc
+    if prev_status != "activating":
+        try:
+            host_service.activate()
+        except Exception as exc:
+            err_msg = str(exc).lower()
+            if "already activating" in err_msg and wait:
+                logger.info("Host '%s' is already activating; waiting for 'up'.", h_name)
+            else:
+                audit_log(
+                    "activate_host",
+                    h_name,
+                    {"host_id": h_id, "error": str(exc)},
+                    "FAILED",
+                )
+                raise OvirtMCPError(
+                    f"Failed to activate host '{h_name}': {exc}",
+                    details={"host_id": h_id, "error": str(exc)},
+                ) from exc
 
     curr_status = "activating"
     if wait:
@@ -956,18 +1001,25 @@ def restart_host_tool(
 
     host_service = hosts_service.host_service(h_id)
     try:
-        host_service.fence(fence_type=sdk_types.FenceType.RESTART)
+        host_service.fence(fence_type="restart")
     except Exception as exc:
-        audit_log(
-            "restart_host",
-            h_name,
-            {"host_id": h_id, "error": str(exc)},
-            "FAILED",
-        )
-        raise OvirtMCPError(
-            f"Failed to initiate fence restart on host '{h_name}': {exc}",
-            details={"host_id": h_id, "error": str(exc)},
-        ) from exc
+        err_str = str(exc).lower()
+        if "timed out" in err_str and wait:
+            logger.info(
+                "Fence restart dispatch on host '%s' timed out on HTTP client, but request was accepted by engine. Continuing to poll status.",
+                h_name,
+            )
+        else:
+            audit_log(
+                "restart_host",
+                h_name,
+                {"host_id": h_id, "error": str(exc)},
+                "FAILED",
+            )
+            raise OvirtMCPError(
+                f"Failed to initiate fence restart on host '{h_name}': {exc}",
+                details={"host_id": h_id, "error": str(exc)},
+            ) from exc
 
     curr_status = "reboot"
     if wait:
@@ -993,6 +1045,706 @@ def restart_host_tool(
         current_status=curr_status,
         active_vms_count=0,
         message=f"Host '{h_name}' restart initiated via power management fencing (status: {curr_status}).",
+    )
+
+
+def stop_host_tool(
+    name_or_id: str,
+    confirm: bool = False,
+    wait: bool = False,
+    timeout_seconds: int = 300,
+    dry_run: bool = False,
+) -> HostLifecycleResult:
+    """Stop / power off a hypervisor host via out-of-band power management fencing.
+
+    Strict Enterprise Safety Matrix ("Guard-Before-Act"):
+      1. Maintenance Gate: The host MUST be in 'maintenance' status. If the host is 'up',
+         'preparing_for_maintenance', or in another transitional state, stop is STRICTLY BLOCKED.
+      2. Zero VMs Gate: Running virtual machine count MUST be exactly 0.
+      3. Power Management Gate: Verifies that physical out-of-band IPMI / fencing (or fence_vmware)
+         is configured and enabled. In environments without IPMI/fencing, reports an explicit diagnostic
+         error directing users to Administration Portal 'Management -> SSH Management -> Stop' or fence agent configuration.
+      4. Safe Mode Gate: Requires explicit confirm=True.
+
+    Args:
+        name_or_id: Display name or UUID of the hypervisor host.
+        confirm: Explicit confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
+        wait: If True, blocks until the host reaches down/offline state.
+        timeout_seconds: Maximum wait duration.
+        dry_run: If True, validates safety gates and previews stop without executing fence action.
+
+    Returns:
+        HostLifecycleResult with outcome details.
+    """
+    if not dry_run:
+        require_destructive_confirmation(
+            f"stop / power off hypervisor host '{name_or_id}' via power management",
+            confirmed=confirm,
+        )
+    else:
+        require_mutation_allowed("stop_host")
+
+    client = get_client()
+    conn = client.get_connection()
+    system_service = conn.system_service()
+    hosts_service = system_service.hosts_service()
+
+    host = client.find_resource_by_id_or_name(hosts_service, name_or_id, "host")
+    h_id = str(host.id)
+    h_name = str(host.name)
+    status_obj = getattr(host, "status", None)
+    prev_status = getattr(status_obj, "value", str(status_obj or "unknown")).lower()
+
+    # ── Enterprise Guard 1: Status Gate ──────────────────────────────────────────
+    if prev_status == "preparing_for_maintenance":
+        raise OvirtValidationError(
+            f"Cannot stop host '{h_name}': Host is currently 'preparing_for_maintenance'. "
+            "Virtual machine migrations are actively in progress. Please wait until maintenance "
+            "transition completes and all VMs have vacated the host before stopping.",
+            details={"host_id": h_id, "current_status": prev_status},
+        )
+    if prev_status == "up":
+        raise OvirtValidationError(
+            f"Cannot stop host '{h_name}': Host is currently active ('up'). "
+            "Stopping an active hypervisor host would crash running virtual machines and disrupt cluster quorum. "
+            "In accordance with enterprise safety standards, you must first transition the host to maintenance "
+            "mode using ovirt_host_maintenance and ensure all VMs are safely migrated.",
+            details={"host_id": h_id, "current_status": prev_status},
+        )
+    if prev_status == "down":
+        return HostLifecycleResult(
+            success=True,
+            action="stop",
+            host_id=h_id,
+            host_name=h_name,
+            previous_status=prev_status,
+            current_status="down",
+            active_vms_count=0,
+            dry_run=dry_run,
+            message=f"Host '{h_name}' is already stopped ('down').",
+        )
+    if prev_status != "maintenance":
+        raise OvirtValidationError(
+            f"Cannot stop host '{h_name}': Host must be in 'maintenance' status before stopping "
+            f"(current status: '{prev_status}'). Please place the host into maintenance first.",
+            details={"host_id": h_id, "current_status": prev_status},
+        )
+
+    # ── Enterprise Guard 2: Zero VMs Gate ────────────────────────────────────────
+    active_count, active_vms = _get_active_vms_on_host(system_service, h_name, h_id)
+    if active_count > 0:
+        raise OvirtValidationError(
+            f"Cannot stop host '{h_name}': {active_count} virtual machine(s) are still running on this host: "
+            f"{', '.join(active_vms)}. All virtual machines must be migrated or stopped before stopping.",
+            details={"host_id": h_id, "active_vms": active_vms},
+        )
+
+    # ── Enterprise Guard 3: Power Management / Fencing Gate ──────────────────────
+    pm_obj = getattr(host, "power_management", None)
+    pm_enabled = bool(getattr(pm_obj, "enabled", False)) if pm_obj else False
+    hw_obj = getattr(host, "hardware_information", None)
+    manuf = getattr(hw_obj, "manufacturer", "Unknown")
+    prod = getattr(hw_obj, "product_name", "Unknown")
+
+    if not pm_enabled:
+        raise OvirtValidationError(
+            f"Cannot stop host '{h_name}' via oVirt power management: Power management (fencing / IPMI) "
+            "is not enabled or configured for this host in oVirt / OLVM. "
+            f"(Detected platform: {manuf} {prod}, nested virtualized: {_is_nested_hypervisor(manuf, prod)}). "
+            "oVirt REST API requires an active out-of-band power management agent (IPMI, iLO, DRAC, or fence_vmware) "
+            "to execute a fence STOP action. In lab environments without IPMI, use the Administration Portal "
+            "'Management -> SSH Management -> Stop' option, or configure a fence agent using ovirt_host_fence_agent_create.",
+            details={
+                "host_id": h_id,
+                "power_management_enabled": False,
+                "hardware": f"{manuf} {prod}",
+            },
+        )
+
+    if dry_run:
+        audit_log("stop_host", h_name, {"host_id": h_id, "dry_run": True}, "SUCCESS")
+        return HostLifecycleResult(
+            success=True,
+            action="stop",
+            host_id=h_id,
+            host_name=h_name,
+            previous_status=prev_status,
+            current_status=prev_status,
+            active_vms_count=0,
+            dry_run=True,
+            message=(
+                f"[DRY RUN] Host '{h_name}' meets all enterprise safety criteria for stop "
+                f"(status: '{prev_status}', 0 active VMs, power management fencing verified: {manuf} {prod}). "
+                "Out-of-band fence STOP would be executed. No changes were made."
+            ),
+        )
+
+    host_service = hosts_service.host_service(h_id)
+    try:
+        host_service.fence(fence_type="stop")
+    except Exception as exc:
+        err_str = str(exc).lower()
+        if "timed out" in err_str and wait:
+            logger.info(
+                "Fence stop dispatch on host '%s' timed out on HTTP client, but request was accepted by engine. Continuing to poll status.",
+                h_name,
+            )
+        else:
+            audit_log(
+                "stop_host",
+                h_name,
+                {"host_id": h_id, "error": str(exc)},
+                "FAILED",
+            )
+            raise OvirtMCPError(
+                f"Failed to initiate fence stop on host '{h_name}': {exc}",
+                details={"host_id": h_id, "error": str(exc)},
+            ) from exc
+
+    curr_status = "down"
+    if wait:
+        start_time = time.time()
+        while time.time() - start_time < timeout_seconds:
+            time.sleep(5)
+            try:
+                refreshed = host_service.get()
+                st = getattr(getattr(refreshed, "status", None), "value", "").lower()
+                curr_status = st
+                if st in ("down", "maintenance"):
+                    break
+            except Exception as poll_exc:
+                logger.debug("Transient poll error during host stop: %s", poll_exc)
+
+    audit_log("stop_host", h_name, {"host_id": h_id, "status": curr_status}, "SUCCESS")
+    return HostLifecycleResult(
+        success=True,
+        action="stop",
+        host_id=h_id,
+        host_name=h_name,
+        previous_status=prev_status,
+        current_status=curr_status,
+        active_vms_count=0,
+        message=f"Host '{h_name}' fence stop initiated successfully via power management (status: {curr_status}).",
+    )
+
+
+def start_host_tool(
+    name_or_id: str,
+    confirm: bool = False,
+    wait: bool = False,
+    timeout_seconds: int = 300,
+    dry_run: bool = False,
+) -> HostLifecycleResult:
+    """Power on a stopped hypervisor host via out-of-band power management (fencing).
+
+    Args:
+        name_or_id: Display name or UUID of the hypervisor host.
+        confirm: Explicit confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
+        wait: If True, blocks until the host reaches active 'up' or 'maintenance' status.
+        timeout_seconds: Maximum wait duration.
+        dry_run: If True, validates gates and previews start without executing fence action.
+
+    Returns:
+        HostLifecycleResult with outcome details.
+    """
+    if not dry_run:
+        require_destructive_confirmation(
+            f"power on hypervisor host '{name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("start_host")
+
+    client = get_client()
+    conn = client.get_connection()
+    system_service = conn.system_service()
+    hosts_service = system_service.hosts_service()
+
+    host = client.find_resource_by_id_or_name(hosts_service, name_or_id, "host")
+    h_id = str(host.id)
+    h_name = str(host.name)
+    status_obj = getattr(host, "status", None)
+    prev_status = getattr(status_obj, "value", str(status_obj or "unknown")).lower()
+
+    if prev_status == "up":
+        return HostLifecycleResult(
+            success=True,
+            action="start",
+            host_id=h_id,
+            host_name=h_name,
+            previous_status=prev_status,
+            current_status="up",
+            active_vms_count=0,
+            dry_run=dry_run,
+            message=f"Host '{h_name}' is already active ('up').",
+        )
+
+    if dry_run:
+        audit_log("start_host", h_name, {"host_id": h_id, "dry_run": True}, "SUCCESS")
+        return HostLifecycleResult(
+            success=True,
+            action="start",
+            host_id=h_id,
+            host_name=h_name,
+            previous_status=prev_status,
+            current_status=prev_status,
+            active_vms_count=0,
+            dry_run=True,
+            message=f"[DRY RUN] Host '{h_name}' (status: '{prev_status}') is ready to be powered on via fence agent. No changes were made.",
+        )
+
+    host_service = hosts_service.host_service(h_id)
+    try:
+        host_service.fence(fence_type="start")
+    except Exception as exc:
+        err_str = str(exc).lower()
+        if "timed out" in err_str and wait:
+            logger.info(
+                "Power on dispatch on host '%s' timed out on HTTP client, but request was accepted by engine. Continuing to poll status.",
+                h_name,
+            )
+        else:
+            audit_log(
+                "start_host",
+                h_name,
+                {"host_id": h_id, "error": str(exc)},
+                "FAILED",
+            )
+            raise OvirtMCPError(
+                f"Failed to initiate power on (start) on host '{h_name}': {exc}",
+                details={"host_id": h_id, "error": str(exc)},
+            ) from exc
+
+    curr_status = "up"
+    if wait:
+        start_time = time.time()
+        while time.time() - start_time < timeout_seconds:
+            time.sleep(5)
+            try:
+                refreshed = host_service.get()
+                st = getattr(getattr(refreshed, "status", None), "value", "").lower()
+                curr_status = st
+                if st in ("up", "maintenance"):
+                    break
+            except Exception as poll_exc:
+                logger.debug("Transient poll error during host start: %s", poll_exc)
+
+    audit_log("start_host", h_name, {"host_id": h_id, "status": curr_status}, "SUCCESS")
+    return HostLifecycleResult(
+        success=True,
+        action="start",
+        host_id=h_id,
+        host_name=h_name,
+        previous_status=prev_status,
+        current_status=curr_status,
+        active_vms_count=0,
+        message=f"Host '{h_name}' power-on initiated successfully (status: {curr_status}).",
+    )
+
+
+def probe_host_fence_tool(name_or_id: str) -> HostFenceTestResult:
+    """Test out-of-band power management / fence connectivity and query power state.
+
+    Performs a non-disruptive query ('status') against the configured fence agents for the host.
+
+    Args:
+        name_or_id: Display name or UUID of the hypervisor host.
+
+    Returns:
+        HostFenceTestResult with probe outcome.
+    """
+    client = get_client()
+    conn = client.get_connection()
+    system_service = conn.system_service()
+    hosts_service = system_service.hosts_service()
+
+    host = client.find_resource_by_id_or_name(hosts_service, name_or_id, "host")
+    h_id = str(host.id)
+    h_name = str(host.name)
+
+    host_service = hosts_service.host_service(h_id)
+    try:
+        res = host_service.fence(fence_type="status")
+        power_status = getattr(res, "power_status", None) or getattr(res, "status", None)
+        st_val = getattr(power_status, "value", None)
+        if st_val is not None:
+            power_status_str = str(st_val)
+        elif power_status is not None:
+            power_status_str = str(power_status)
+        else:
+            power_status_str = str(res) if res is not None else "unknown"
+
+        return HostFenceTestResult(
+            success=True,
+            host_id=h_id,
+            host_name=h_name,
+            power_status=power_status_str,
+            message=f"Power management test for host '{h_name}' succeeded. Reported status: {power_status_str}.",
+            details={"raw_status": str(res)},
+        )
+    except Exception as exc:
+        return HostFenceTestResult(
+            success=False,
+            host_id=h_id,
+            host_name=h_name,
+            power_status="unknown",
+            message=f"Power management test for host '{h_name}' failed: {exc}",
+            details={"error": str(exc)},
+        )
+
+
+test_host_fence_tool = probe_host_fence_tool
+
+
+def update_host_power_management_tool(
+    name_or_id: str,
+    enabled: bool | None = None,
+    automatic_pm_enabled: bool | None = None,
+    kdump_detection: bool | None = None,
+    dry_run: bool = False,
+) -> HostPowerManagementResult:
+    """Enable, disable, or configure out-of-band power management for a hypervisor host.
+
+    Args:
+        name_or_id: Display name or UUID of the hypervisor host.
+        enabled: Whether to enable or disable power management.
+        automatic_pm_enabled: Whether the engine automatically fences the host on failure.
+        kdump_detection: Whether kdump detection prevents fencing during kernel dump.
+        dry_run: If True, simulates configuration changes without saving.
+
+    Returns:
+        HostPowerManagementResult with updated settings.
+    """
+    require_mutation_allowed("update_host_power_management")
+
+    client = get_client()
+    conn = client.get_connection()
+    system_service = conn.system_service()
+    hosts_service = system_service.hosts_service()
+
+    host = client.find_resource_by_id_or_name(hosts_service, name_or_id, "host")
+    h_id = str(host.id)
+    h_name = str(host.name)
+
+    existing_pm = getattr(host, "power_management", None)
+    new_enabled = enabled if enabled is not None else bool(getattr(existing_pm, "enabled", False))
+    new_auto = (
+        automatic_pm_enabled
+        if automatic_pm_enabled is not None
+        else bool(getattr(existing_pm, "automatic_pm_enabled", False))
+    )
+    new_kdump = (
+        kdump_detection
+        if kdump_detection is not None
+        else bool(getattr(existing_pm, "kdump_detection", False))
+    )
+
+    if dry_run:
+        audit_log(
+            "update_host_power_management",
+            h_name,
+            {"host_id": h_id, "dry_run": True},
+            "SUCCESS",
+        )
+        return HostPowerManagementResult(
+            success=True,
+            host_id=h_id,
+            host_name=h_name,
+            enabled=new_enabled,
+            automatic_pm_enabled=new_auto,
+            kdump_detection=new_kdump,
+            dry_run=True,
+            message=(
+                f"[DRY RUN] Power management for host '{h_name}' would be updated to: "
+                f"enabled={new_enabled}, automatic_pm_enabled={new_auto}, kdump_detection={new_kdump}."
+            ),
+        )
+
+    pm_kwargs: dict[str, Any] = {
+        "enabled": new_enabled,
+        "automatic_pm_enabled": new_auto,
+        "kdump_detection": new_kdump,
+    }
+    host_service = hosts_service.host_service(h_id)
+    try:
+        host_service.update(sdk_types.Host(power_management=sdk_types.PowerManagement(**pm_kwargs)))
+    except Exception as exc:
+        audit_log(
+            "update_host_power_management",
+            h_name,
+            {"host_id": h_id, "error": str(exc)},
+            "FAILED",
+        )
+        raise OvirtMCPError(
+            f"Failed to update power management on host '{h_name}': {exc}",
+            details={"host_id": h_id, "error": str(exc)},
+        ) from exc
+
+    audit_log(
+        "update_host_power_management",
+        h_name,
+        {"host_id": h_id, "enabled": new_enabled, "automatic": new_auto},
+        "SUCCESS",
+    )
+    return HostPowerManagementResult(
+        success=True,
+        host_id=h_id,
+        host_name=h_name,
+        enabled=new_enabled,
+        automatic_pm_enabled=new_auto,
+        kdump_detection=new_kdump,
+        dry_run=False,
+        message=(
+            f"Power management for host '{h_name}' updated successfully "
+            f"(enabled={new_enabled}, automatic={new_auto}, kdump={new_kdump})."
+        ),
+    )
+
+
+def list_host_fence_agents_tool(name_or_id: str) -> list[FenceAgentInfo]:
+    """List all out-of-band power management fence agents configured for a host.
+
+    Args:
+        name_or_id: Display name or UUID of the hypervisor host.
+
+    Returns:
+        List of FenceAgentInfo objects.
+    """
+    client = get_client()
+    conn = client.get_connection()
+    system_service = conn.system_service()
+    hosts_service = system_service.hosts_service()
+
+    host = client.find_resource_by_id_or_name(hosts_service, name_or_id, "host")
+    h_id = str(host.id)
+
+    host_service = hosts_service.host_service(h_id)
+    agents_service = host_service.fence_agents_service()
+    agents = agents_service.list()
+
+    def _format_agent_options(opts: Any) -> str | None:
+        if not opts:
+            return None
+        if isinstance(opts, str):
+            return opts
+        if isinstance(opts, (list, tuple)):
+            items = []
+            for item in opts:
+                n = getattr(item, "name", None)
+                v = getattr(item, "value", None)
+                if n and v is not None:
+                    items.append(f"{n}={v}")
+                elif n:
+                    items.append(str(n))
+                else:
+                    items.append(str(item))
+            return ", ".join(items) if items else None
+        return str(opts)
+
+    return [
+        FenceAgentInfo(
+            id=str(agent.id),
+            host_id=h_id,
+            order=getattr(agent, "order", None),
+            type=getattr(agent, "type", None),
+            address=getattr(agent, "address", None),
+            username=getattr(agent, "username", None),
+            port=getattr(agent, "port", None),
+            options=_format_agent_options(getattr(agent, "options", None)),
+            concurrent=getattr(agent, "concurrent", None),
+            encrypt_options=getattr(agent, "encrypt_options", None),
+        )
+        for agent in agents
+    ]
+
+
+def create_host_fence_agent_tool(
+    name_or_id: str,
+    type: str,
+    address: str,
+    username: str,
+    password: str,
+    order: int = 1,
+    port: int | None = None,
+    options: str | None = None,
+    concurrent: bool = False,
+    encrypt_options: bool = False,
+    dry_run: bool = False,
+) -> FenceAgentResult:
+    """Add a new fence agent (IPMI, iLO, DRAC, etc.) to a hypervisor host.
+
+    Args:
+        name_or_id: Display name or UUID of the hypervisor host.
+        type: Agent type (e.g. 'ipmilan', 'drac7', 'ilo4', 'apc', 'fence_vmware').
+        address: IP address or FQDN of the BMC / management controller.
+        username: Management controller username.
+        password: Management controller password.
+        order: Priority order (1 for primary, 2 for secondary).
+        port: Management port (e.g. 623 for IPMI).
+        options: Custom options (e.g. 'lanplus=1', 'slot=7').
+        concurrent: Whether this agent executes concurrently with others.
+        encrypt_options: Whether agent options should be encrypted.
+        dry_run: If True, simulates addition without persisting.
+
+    Returns:
+        FenceAgentResult with outcome details.
+    """
+    require_mutation_allowed("create_host_fence_agent")
+
+    client = get_client()
+    conn = client.get_connection()
+    system_service = conn.system_service()
+    hosts_service = system_service.hosts_service()
+
+    host = client.find_resource_by_id_or_name(hosts_service, name_or_id, "host")
+    h_id = str(host.id)
+    h_name = str(host.name)
+
+    if dry_run:
+        audit_log(
+            "create_host_fence_agent",
+            h_name,
+            {"host_id": h_id, "dry_run": True},
+            "SUCCESS",
+        )
+        return FenceAgentResult(
+            success=True,
+            action="create",
+            host_id=h_id,
+            agent_type=type,
+            dry_run=True,
+            message=(
+                f"[DRY RUN] Fence agent '{type}' at '{address}' (order: {order}) "
+                f"would be added to host '{h_name}'. No changes were made."
+            ),
+        )
+
+    agent_kwargs: dict[str, Any] = {
+        "type": type,
+        "address": address,
+        "username": username,
+        "password": password,
+        "order": order,
+        "concurrent": concurrent,
+        "encrypt_options": encrypt_options,
+    }
+    if port is not None:
+        agent_kwargs["port"] = port
+    if options is not None:
+        agent_kwargs["options"] = options
+
+    host_service = hosts_service.host_service(h_id)
+    agents_service = host_service.fence_agents_service()
+    try:
+        created = agents_service.add(sdk_types.Agent(**agent_kwargs))
+        agent_id = str(getattr(created, "id", "created"))
+    except Exception as exc:
+        audit_log(
+            "create_host_fence_agent",
+            h_name,
+            {"host_id": h_id, "type": type, "address": address, "error": str(exc)},
+            "FAILED",
+        )
+        raise OvirtMCPError(
+            f"Failed to add fence agent to host '{h_name}': {exc}",
+            details={"host_id": h_id, "type": type, "address": address, "error": str(exc)},
+        ) from exc
+
+    audit_log(
+        "create_host_fence_agent",
+        h_name,
+        {"host_id": h_id, "agent_id": agent_id, "type": type},
+        "SUCCESS",
+    )
+    return FenceAgentResult(
+        success=True,
+        action="create",
+        host_id=h_id,
+        agent_id=agent_id,
+        agent_type=type,
+        dry_run=False,
+        message=f"Fence agent '{type}' (ID: {agent_id}, order: {order}) added successfully to host '{h_name}'.",
+    )
+
+
+def delete_host_fence_agent_tool(
+    name_or_id: str,
+    agent_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> FenceAgentResult:
+    """Delete a fence agent from a hypervisor host.
+
+    Args:
+        name_or_id: Display name or UUID of the hypervisor host.
+        agent_id: UUID of the fence agent to delete.
+        confirm: Explicit confirmation required in Safe Mode (MCP_SAFE_MODE=true).
+        dry_run: If True, simulates removal without executing.
+
+    Returns:
+        FenceAgentResult with outcome details.
+    """
+    if not dry_run:
+        require_destructive_confirmation(
+            f"delete fence agent '{agent_id}' from host '{name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("delete_host_fence_agent")
+
+    client = get_client()
+    conn = client.get_connection()
+    system_service = conn.system_service()
+    hosts_service = system_service.hosts_service()
+
+    host = client.find_resource_by_id_or_name(hosts_service, name_or_id, "host")
+    h_id = str(host.id)
+    h_name = str(host.name)
+
+    if dry_run:
+        audit_log(
+            "delete_host_fence_agent",
+            h_name,
+            {"host_id": h_id, "agent_id": agent_id, "dry_run": True},
+            "SUCCESS",
+        )
+        return FenceAgentResult(
+            success=True,
+            action="delete",
+            host_id=h_id,
+            agent_id=agent_id,
+            dry_run=True,
+            message=f"[DRY RUN] Fence agent '{agent_id}' would be deleted from host '{h_name}'. No changes were made.",
+        )
+
+    host_service = hosts_service.host_service(h_id)
+    agents_service = host_service.fence_agents_service()
+    agent_service = agents_service.agent_service(agent_id)
+    try:
+        agent_service.remove()
+    except Exception as exc:
+        audit_log(
+            "delete_host_fence_agent",
+            h_name,
+            {"host_id": h_id, "agent_id": agent_id, "error": str(exc)},
+            "FAILED",
+        )
+        raise OvirtMCPError(
+            f"Failed to delete fence agent '{agent_id}' from host '{h_name}': {exc}",
+            details={"host_id": h_id, "agent_id": agent_id, "error": str(exc)},
+        ) from exc
+
+    audit_log(
+        "delete_host_fence_agent",
+        h_name,
+        {"host_id": h_id, "agent_id": agent_id},
+        "SUCCESS",
+    )
+    return FenceAgentResult(
+        success=True,
+        action="delete",
+        host_id=h_id,
+        agent_id=agent_id,
+        dry_run=False,
+        message=f"Fence agent '{agent_id}' removed successfully from host '{h_name}'.",
     )
 
 
@@ -2307,15 +3059,21 @@ def update_host_tool(
     name: str | None = None,
     comment: str | None = None,
     cluster: str | None = None,
+    address: str | None = None,
+    ssh_port: int | None = None,
+    spm_priority: int | None = None,
     dry_run: bool = False,
 ) -> HostDetail:
-    """Update hypervisor host configuration (name, comment, or cluster relocation).
+    """Update hypervisor host configuration (name, comment, cluster relocation, address, SSH port, or SPM priority).
 
     Args:
         name_or_id: Current name or UUID of the host.
         name: Optional new display name for the host.
         comment: Optional updated comment for the host.
         cluster: Optional target cluster name or UUID to move the host to (host must be in maintenance).
+        address: Optional new IP address or FQDN for the host.
+        ssh_port: Optional custom SSH management port.
+        spm_priority: Optional Storage Pool Manager (SPM) priority score (1-10, default 5).
         dry_run: If True, validates changes without applying them.
 
     Returns:
@@ -2337,9 +3095,29 @@ def update_host_tool(
     if comment is not None:
         host_kwargs["comment"] = comment
     if cluster is not None:
+        require_host_status(
+            host_name,
+            getattr(host, "status", None),
+            ("maintenance", "non_operational", "down"),
+            action_name="update_host_cluster",
+        )
         clusters_service = conn.system_service().clusters_service()
         cluster_obj = client.find_resource_by_id_or_name(clusters_service, cluster, "cluster")
         host_kwargs["cluster"] = sdk_types.Cluster(id=str(cluster_obj.id))
+    if address is not None:
+        host_kwargs["address"] = address
+    if ssh_port is not None:
+        port_num = int(ssh_port)
+        if not (1 <= port_num <= 65535):
+            raise OvirtValidationError(f"Invalid SSH port {ssh_port}. Must be between 1 and 65535.")
+        host_kwargs["ssh"] = sdk_types.Ssh(port=port_num)
+    if spm_priority is not None:
+        prio = int(spm_priority)
+        if prio != -1 and not (1 <= prio <= 10):
+            raise OvirtValidationError(
+                f"Invalid SPM priority {spm_priority}. Must be an integer between 1 and 10 (or -1 for Never)."
+            )
+        host_kwargs["spm"] = sdk_types.Spm(priority=prio)
 
     if not host_kwargs:
         raise OvirtValidationError("No attributes provided to update for host.")

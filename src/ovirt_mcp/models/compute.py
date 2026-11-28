@@ -14,6 +14,9 @@ class VmUpdateResult(BaseModel):
     cpu_sockets: int | None = Field(default=None, description="Updated CPU sockets count")
     ha_enabled: bool | None = Field(default=None, description="Updated HA status")
     description: str | None = Field(default=None, description="Updated description")
+    comment: str | None = Field(default=None, description="Updated comment")
+    delete_protected: bool | None = Field(default=None, description="Updated delete protection")
+    cluster: str | None = Field(default=None, description="Updated cluster assignment")
     message: str = Field(description="Human-readable outcome description")
 
 

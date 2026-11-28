@@ -135,7 +135,7 @@ The pre-flight diagnostic verifies:
 1. `.env` and system environment variable loading.
 2. Engine REST API reachability and TLS/SSL certificate handshake.
 3. AAA user authentication and session negotiation.
-4. Engine version compatibility and reports the count of successfully registered MCP tools (186 tools).
+4. Engine version compatibility and reports the count of successfully registered MCP tools (197 tools).
 
 ---
 
@@ -398,7 +398,7 @@ In the oVirt/OLVM WebAdmin GUI, buttons are **constantly greyed out and disabled
 
 The oVirt REST API does **not** grey out operations. Calling an invalid action results in cryptic HTTP 409 Conflict errors or engine race conditions.
 
-To eliminate this vulnerability, `ovirt-mcp` implements centralized **Pre-flight Status Guards** across all 186 tools:
+To eliminate this vulnerability, `ovirt-mcp` implements centralized **Pre-flight Status Guards** across all 197 tools:
 - **Instant Local Rejection (<5ms):** Inspects the target's operational state (`Host`, `VM`, `Disk`, `Storage Domain`, `Template`, `Snapshot`) before making mutating engine calls.
 - **Transitional State Protection:** Strictly blocks actions while entities are in transitional states (`saving_state`, `image_locked`, `preparing_for_maintenance`, `reboot`, `restoring_state`).
 - **Human- & AI-Readable Remediation:** Standardizes errors into clear guidance explaining *why* the operation was blocked, what status is required, and what prerequisite action must be performed first.
@@ -441,7 +441,7 @@ ovirt_<domain>_[<subresource>_]<action>
 
 ## Tool Catalog & Overview
 
-The server exposes **186 production-grade tools** structured into 18 logical resource domains, strictly adhering to the `ovirt_<domain>_[<subresource>_]<action>` naming pattern.
+The server exposes **197 production-grade tools** structured into 18 logical resource domains, strictly adhering to the `ovirt_<domain>_[<subresource>_]<action>` naming pattern.
 
 > 📘 **Exhaustive Documentation:** For the complete, parameter-by-parameter reference catalog, input/output schemas, safe mode constraints, and JSON response examples for every tool, see **[TOOLS.md](TOOLS.md)**.
 > 📊 **SDK Parity Matrix:** For comprehensive mapping of official `ovirtsdk4` Python SDK attributes and services vs MCP coverage, see **[SDK_COVERAGE.md](SDK_COVERAGE.md)** (or run `ovirt-mcp --audit`).
@@ -452,13 +452,13 @@ The server exposes **186 production-grade tools** structured into 18 logical res
 |---|-----------------|-------------|:-----------:|----------------------------|----------------|
 | 1 | **Testing & Connectivity** | `ovirt_test_connection` | 1 | Engine connectivity validation, version & build metadata | [TOOLS.md#1](TOOLS.md#1-ovirt_test_connection) |
 | 2 | **Virtual Machines & Compute** | `ovirt_vm_*` | 22 | VM inventory, lifecycle, CPU/NUMA pinning, snapshots, CD-ROM/ISO, graphics consoles, SPICE/VNC tickets, and real-time runtime telemetry | [TOOLS.md#2](TOOLS.md#2-ovirt_vm_list) |
-| 3 | **Virtual Disks & ISO Media** | `ovirt_disk_*`, `ovirt_storage_iso_*` | 8 | Floating & attached virtual disk lifecycle, attachment, resizing, moving, copying, sparsify (TRIM), and ISO storage querying | [TOOLS.md#3](TOOLS.md#24-ovirt_storage_iso_list) |
-| 4 | **Hypervisors & Hosts** | `ovirt_host_*` | 13 | Hypervisor node inventory, hardware metrics, CPU/memory stats, maintenance mode, host activation, power restart, host upgrades, NUMA nodes, physical NICs, devices, and storage connections | [TOOLS.md#4](TOOLS.md#41-ovirt_host_list) |
+| 3 | **Virtual Disks & ISO Media** | `ovirt_disk_*`, `ovirt_storage_iso_*` | 9 | Floating & attached virtual disk lifecycle, attachment, metadata update, resizing, moving, copying, sparsify (TRIM), and ISO storage querying | [TOOLS.md#3](TOOLS.md#24-ovirt_storage_iso_list) |
+| 4 | **Hypervisors & Hosts** | `ovirt_host_*` | 20 | Hypervisor node inventory, hardware metrics, CPU/memory stats, maintenance mode, host activation, power restart/stop/start, out-of-band IPMI & fencing management, host upgrades, NUMA nodes, physical NICs, devices, and storage connections | [TOOLS.md#4](TOOLS.md#41-ovirt_host_list) |
 | 5 | **Affinity & Placement** | `ovirt_affinity_*`, `ovirt_cluster_affinity_*`, `ovirt_*_label_*` | 14 | Host & VM affinity labels, cluster affinity groups (positive/negative VM-VM and VM-Host rules, enforcing/soft policies), and entity label assignments | [TOOLS.md#5](TOOLS.md#54-ovirt_affinity_label_list) |
 | 6 | **Host Networking & SAN** | `ovirt_host_network_*`, `ovirt_host_iscsi_*`, `ovirt_host_bond_*` | 6 | Host network attachments, network sync, iSCSI portal discovery and login, and bond interface configuration | [TOOLS.md#6](TOOLS.md#68-ovirt_host_network_attachment_list) |
 | 7 | **Storage Domains** | `ovirt_storage_domain_*` | 8 | Storage domain inventory, NFS creation, activation, maintenance, detaching, deletion, space health, overcommitment ratios, domain IOPS, and workload mapping | [TOOLS.md#7](TOOLS.md#72-ovirt_storage_domain_list) |
 | 8 | **Templates & Appliances** | `ovirt_template_*`, `ovirt_vm_export`, `ovirt_vm_import`, `ovirt_disk_export` | 7 | VM template creation from VMs, template deletion, OVA appliance export/import, and disk export | [TOOLS.md#8](TOOLS.md#80-ovirt_template_list) |
-| 9 | **Clusters & Data Centers** | `ovirt_cluster_*`, `ovirt_datacenter_*` | 5 | Cluster inventory and configuration (CPU types, compatibility versions, memory overcommit, FIPS, BIOS type, live migration & scheduling policies), and Data Center management | [TOOLS.md#9](TOOLS.md#87-ovirt_cluster_list) |
+| 9 | **Clusters & Data Centers** | `ovirt_cluster_*`, `ovirt_datacenter_*` | 8 | Cluster inventory, scheduling policies, policy thresholds, live migration policies, memory ballooning, HA reservation, KSM, and Data Center management & updates | [TOOLS.md#9](TOOLS.md#87-ovirt_cluster_list) |
 | 10 | **Resource Quotas** | `ovirt_quota_*` | 4 | Cluster vCPU/RAM limits, storage domain gigabyte limits, and quota lifecycle enforcement | [TOOLS.md#10](TOOLS.md#91-ovirt_quota_list) |
 | 11 | **Logical Networks & vNICs** | `ovirt_network_*`, `ovirt_network_profile_*` | 5 | Logical network management (VLAN tagging, MTU, VM network assignment) and vNIC profile listing | [TOOLS.md#11](TOOLS.md#95-ovirt_network_list) |
 | 12 | **Resource Tags** | `ovirt_tag_*`, `ovirt_*_tag_*` | 9 | Tag hierarchy management, assigning and unassigning tags across VMs, hosts, and users | [TOOLS.md#12](TOOLS.md#99-ovirt_tag_list) |
@@ -467,8 +467,8 @@ The server exposes **186 production-grade tools** structured into 18 logical res
 | 15 | **Virtual Machine Pools** | `ovirt_vm_pool_*` | 6 | Stateful & stateless VDI desktop pools, pool creation, parameter updates, allocation, and deletion | [TOOLS.md#15](TOOLS.md#122-ovirt_vm_pool_list) |
 | 16 | **Backup & Incremental CBT** | `ovirt_vm_checkpoint_*`, `ovirt_vm_backup_*` | 7 | Changed Block Tracking (CBT) checkpoint management, live backup sessions, scratch disk overlays, and backup finalization | [TOOLS.md#16](TOOLS.md#128-ovirt_vm_checkpoint_list) |
 | 17 | **Asynchronous Jobs & Progress** | `ovirt_job_*` | 2 | Real-time monitoring of asynchronous engine operations, execution sub-steps, progress percentages (0-100%), and execution host mapping | [TOOLS.md#17](TOOLS.md#135-ovirt_job_list) |
-| 18 | **Operational Parity & Maintenance** | Multiple | 49 | Host provisioning/reinstallation/deletion, VM live migration cancel/suspend/reset/freeze/thaw/auto-pin/clone, snapshot-to-VM cloning, Cloud-Init & Sysprep guest initialization, watchdogs, host PCI devices, host network copying & approval, cluster rolling upgrade, storage domain disaster recovery VM registration, storage domain OVF sync/LUN refresh/reduce/update, virtual disk get/delete/reduce/convert/LUN refresh, cluster create/delete/network sync/emulated machine reset, datacenter create/delete/task cleanup, and template export/update | [TOOLS.md#18](TOOLS.md#138-ovirt_host_reinstall) |
-| **Total** | | | **186** | **Full-Stack Enterprise Virtualization Operations** | **[Complete Catalog](TOOLS.md)** |
+| 18 | **Operational Parity & Maintenance** | Multiple | 56 | Host provisioning/reinstallation/deletion, VM live migration cancel/suspend/reset/freeze/thaw/auto-pin/clone, snapshot-to-VM cloning, Cloud-Init & Sysprep guest initialization, watchdogs, host PCI devices, host network copying & approval, cluster rolling upgrade, storage domain disaster recovery VM registration, storage domain OVF sync/LUN refresh/reduce/update, virtual disk get/delete/reduce/convert/LUN refresh, cluster create/delete/network sync/emulated machine reset, datacenter create/delete/task cleanup, and template export/update | [TOOLS.md#18](TOOLS.md#138-ovirt_host_reinstall) |
+| **Total** | | | **197** | **Full-Stack Enterprise Virtualization Operations** | **[Complete Catalog](TOOLS.md)** |
 
 ---
 
@@ -550,7 +550,7 @@ Add the `ovirt` server configuration (using either `ghcr.io/gerilab/ovirt-mcp:la
   }
 }
 ```
-Restart Claude Desktop. The hammer icon will show all 186 oVirt tools loaded!
+Restart Claude Desktop. The hammer icon will show all 197 oVirt tools loaded!
 
 ---
 
@@ -997,7 +997,7 @@ If your extension manages MCP servers via its own JSON file (e.g. `cline_mcp_set
 
 #### Step 6: Verify in Remote VS Code
 
-1. In the Cline or Roo Code MCP panel on the remote host, check that the `ovirt` server has a green status indicator and reports all 186 tools.
+1. In the Cline or Roo Code MCP panel on the remote host, check that the `ovirt` server has a green status indicator and reports all 197 tools.
 2. In the AI chat, submit a test prompt:
    ```text
    Test hypervisor connection using ovirt_test_connection, then list the first 5 VMs with ovirt_vm_list.
@@ -1014,7 +1014,7 @@ If your extension manages MCP servers via its own JSON file (e.g. `cline_mcp_set
 Just like with VS Code Remote - SSH, when Kiro IDE connects to a remote Linux jumpbox:
 - The Kiro UI client runs on your local machine.
 - Kiro's background agent runner and MCP server processes execute **remotely** on the jumpbox.
-- All 186 `ovirt-mcp` tools run natively in the remote Linux virtualenv with direct access to internal OLVM/oVirt management subnets.
+- All 197 `ovirt-mcp` tools run natively in the remote Linux virtualenv with direct access to internal OLVM/oVirt management subnets.
 
 #### Step 1: Connect to Remote Linux Host in Kiro
 
@@ -1092,7 +1092,7 @@ If you want `ovirt-mcp` to be available across all workspaces on your remote Lin
 
 #### Step 4: Verification and Live Interaction in Kiro
 
-1. In Kiro's MCP panel, verify that `ovirt` shows **Connected** with 186 tools available.
+1. In Kiro's MCP panel, verify that `ovirt` shows **Connected** with 197 tools available.
 2. Open the Kiro Agent chat panel and try the following real-world virtualization workflows:
 
 ##### Diagnostic Query:

@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.14] - 2026-11-28
+
+### Added
+- **Out-of-Band Power Management & Fencing Across All Hypervisors (197 Tools Total)**:
+  - `ovirt_host_stop`: Safe power-off hypervisors via out-of-band IPMI / VMware SOAP fencing.
+  - `ovirt_host_start`: Power-on hypervisors via out-of-band power management agents.
+  - `ovirt_host_fence_test`: Probe fence connectivity and query hardware power state (`on`/`off`).
+  - `ovirt_host_power_management_update`: Configure host power management and kdump detection.
+  - `ovirt_host_fence_agent_list`: Enumerate all configured BMC / IPMI / fence agents.
+  - `ovirt_host_fence_agent_create`: Add out-of-band fence agents with nested virtualization options.
+  - `ovirt_host_fence_agent_delete`: Remove fence agents safely with confirmation guards.
+- **Enterprise Lifecycle Safety & Anti-Flapping Protections**:
+  - Enforced Maintenance Gate, Zero VMs Gate, and Power Management Gate across all power operations.
+  - Added anti-flapping cool-down timer handling for engine's 180s hardware quiet-time protection (`FenceQuietTimeBetweenOperationsInSec`).
+  - Added client-side HTTP socket timeout tolerance for slow IPMI / VMware SOAP fence executions.
+- **Documentation & Parity Matrix Sync**:
+  - Updated `README.md` and `TOOLS.md` with complete schemas and sanitized examples for all 197 registered tools.
+  - Fixed `SDK_COVERAGE.md` GitHub Flavored Markdown table rendering.
+
 ## [0.8.13] - 2026-11-28
 
 ### Added

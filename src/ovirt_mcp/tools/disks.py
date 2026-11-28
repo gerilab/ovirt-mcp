@@ -1786,3 +1786,88 @@ def refresh_disk_lun_tool(
         dry_run=False,
         message=f"Direct LUN disk '{disk_name}' ({disk_id}) refreshed successfully.",
     )
+
+
+def update_disk_tool(
+    name_or_id: str,
+    alias: str | None = None,
+    description: str | None = None,
+    wipe_after_delete: bool | None = None,
+    shareable: bool | None = None,
+    read_only: bool | None = None,
+    dry_run: bool = False,
+) -> DiskDetail:
+    """Update virtual disk attributes (alias/name, description, wipe_after_delete, shareable, read_only).
+
+    Args:
+        name_or_id: Alias (name) or UUID of the virtual disk to update.
+        alias: Optional new display name / alias for the disk.
+        description: Optional updated description text.
+        wipe_after_delete: Whether to zero-out / scrub disk blocks upon deletion.
+        shareable: Whether the disk can be attached to multiple VMs simultaneously.
+        read_only: Whether the disk is attached in read-only mode.
+        dry_run: If True, validates changes without applying them.
+
+    Returns:
+        Updated DiskDetail representation.
+    """
+    require_mutation_allowed("update_disk")
+
+    client = get_client()
+    conn = client.get_connection()
+    disks_service = conn.system_service().disks_service()
+
+    disk = client.find_resource_by_id_or_name(disks_service, name_or_id, "disk")
+    disk_id = str(disk.id)
+    disk_name = str(getattr(disk, "name", getattr(disk, "alias", disk_id)))
+
+    # Pre-flight Status Guard
+    require_disk_status(
+        disk_name, getattr(disk, "status", None), ("ok",), action_name="update_disk"
+    )
+
+    disk_kwargs: dict[str, Any] = {}
+    if alias is not None:
+        disk_kwargs["alias"] = alias
+    if description is not None:
+        disk_kwargs["description"] = description
+    if wipe_after_delete is not None:
+        disk_kwargs["wipe_after_delete"] = bool(wipe_after_delete)
+    if shareable is not None:
+        disk_kwargs["shareable"] = bool(shareable)
+    if read_only is not None:
+        disk_kwargs["read_only"] = bool(read_only)
+
+    if not disk_kwargs:
+        raise OvirtValidationError("At least one disk attribute must be specified for update.")
+
+    if dry_run:
+        audit_log(
+            "ovirt_disk_update",
+            disk_name,
+            {"disk_id": disk_id, "fields": list(disk_kwargs.keys()), "dry_run": True},
+            "SUCCESS",
+        )
+        return get_disk_tool(disk_id)
+
+    disk_svc = disks_service.disk_service(disk_id)
+    update_obj = sdk_types.Disk(**disk_kwargs)
+
+    try:
+        disk_svc.update(update_obj)
+        audit_log(
+            "ovirt_disk_update",
+            disk_name,
+            {"disk_id": disk_id, "fields": list(disk_kwargs.keys())},
+            "SUCCESS",
+        )
+    except Exception as exc:
+        audit_log(
+            "ovirt_disk_update",
+            disk_name,
+            {"disk_id": disk_id, "error": str(exc)},
+            "FAILED",
+        )
+        raise OvirtMCPError(f"Failed to update disk '{disk_name}': {exc}") from exc
+
+    return get_disk_tool(disk_id)

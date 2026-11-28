@@ -71,9 +71,20 @@ from ovirt_mcp.tools.vms import (
 
 
 def test_registered_tools_count() -> None:
-    """Verify that all 186 tools are registered in FastMCP."""
+    """Verify that all 197 tools are registered in FastMCP."""
     tools = mcp._tool_manager._tools
-    assert len(tools) == 186
+    assert len(tools) == 197
+    assert "ovirt_host_stop" in tools
+    assert "ovirt_host_start" in tools
+    assert "ovirt_host_fence_test" in tools
+    assert "ovirt_host_power_management_update" in tools
+    assert "ovirt_host_fence_agent_list" in tools
+    assert "ovirt_host_fence_agent_create" in tools
+    assert "ovirt_host_fence_agent_delete" in tools
+    assert "ovirt_datacenter_update" in tools
+    assert "ovirt_disk_update" in tools
+    assert "ovirt_scheduling_policy_list" in tools
+    assert "ovirt_scheduling_policy_get" in tools
     assert "ovirt_vm_initialization_set" in tools
     assert "ovirt_vm_initialization_get" in tools
     assert "ovirt_vm_snapshot_clone" in tools
@@ -1311,6 +1322,61 @@ def test_update_host_tool_success() -> None:
         res = update_host_tool("node01.example.com", comment="Updated comment", dry_run=False)
         assert res.id == "h-1"
         mock_h_svc.update.assert_called_once()
+
+
+def test_update_host_tool_extended_parameters() -> None:
+    """Test update_host with address, ssh_port, and spm_priority."""
+    mock_host = MagicMock(id="h-1", name="node01.example.com")
+    mock_client = MagicMock()
+    mock_client.find_resource_by_id_or_name.return_value = mock_host
+    mock_h_svc = (
+        mock_client.get_connection().system_service().hosts_service().host_service.return_value
+    )
+
+    with (
+        patch("ovirt_mcp.tools.hosts.get_client", return_value=mock_client),
+        patch("ovirt_mcp.tools.hosts.get_host_tool") as mock_get_host,
+    ):
+        mock_get_host.return_value = MagicMock(id="h-1", name="node01.example.com")
+        res = update_host_tool(
+            "node01.example.com",
+            address="192.0.2.50",
+            ssh_port=2222,
+            spm_priority=5,
+            dry_run=False,
+        )
+        assert res.id == "h-1"
+        mock_h_svc.update.assert_called_once()
+        called_spec = mock_h_svc.update.call_args[0][0]
+        assert called_spec.address == "192.0.2.50"
+        assert called_spec.ssh.port == 2222
+        assert called_spec.spm.priority == 5
+
+
+def test_update_host_tool_invalid_ssh_port() -> None:
+    mock_host = MagicMock(id="h-1", name="node01.example.com")
+    mock_client = MagicMock()
+    mock_client.find_resource_by_id_or_name.return_value = mock_host
+
+    with (
+        patch("ovirt_mcp.tools.hosts.get_client", return_value=mock_client),
+        pytest.raises(OvirtValidationError, match=r"Invalid SSH port.*Must be between 1 and 65535"),
+    ):
+        update_host_tool("node01.example.com", ssh_port=70000)
+
+
+def test_update_host_tool_invalid_spm_priority() -> None:
+    mock_host = MagicMock(id="h-1", name="node01.example.com")
+    mock_client = MagicMock()
+    mock_client.find_resource_by_id_or_name.return_value = mock_host
+
+    with (
+        patch("ovirt_mcp.tools.hosts.get_client", return_value=mock_client),
+        pytest.raises(
+            OvirtValidationError, match=r"Invalid SPM priority.*Must be an integer between 1 and 10"
+        ),
+    ):
+        update_host_tool("node01.example.com", spm_priority=20)
 
 
 def test_update_logical_network_tool_invalid_vlan() -> None:

@@ -140,6 +140,140 @@ def test_update_vm_success(monkeypatch: pytest.MonkeyPatch) -> None:
     mock_vm_service.update.assert_called_once()
 
 
+def test_update_vm_extended_parameters(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "ovirt_mcp.tools.guards.get_config",
+        lambda: OvirtConfig(mcp_read_only=False, mcp_safe_mode=False),
+    )
+    mock_client, mock_vm_service, _ = _setup_mock_vm()
+    mock_updated = MagicMock()
+    mock_updated.name = "renamed-vm"
+    mock_updated.description = "New description"
+    mock_updated.comment = "New comment"
+    mock_updated.delete_protected = True
+    mock_updated.memory = 4096 * (1024**2)
+    mock_updated.cpu.topology.cores = 2
+    mock_updated.cpu.topology.sockets = 1
+    mock_updated.high_availability.enabled = False
+    mock_vm_service.update.return_value = mock_updated
+
+    with patch("ovirt_mcp.tools.compute.get_client", return_value=mock_client):
+        res = update_vm_tool(
+            "test-vm",
+            name="renamed-vm",
+            description="New description",
+            comment="New comment",
+            delete_protected=True,
+            memory_guaranteed_mb=2048,
+            memory_max_mb=8192,
+            custom_cpu_model="Haswell-noTSX",
+        )
+
+    assert res.vm_name == "renamed-vm"
+    assert res.description == "New description"
+    assert res.comment == "New comment"
+    assert res.delete_protected is True
+    mock_vm_service.update.assert_called_once()
+    called_spec = mock_vm_service.update.call_args[0][0]
+    assert called_spec.name == "renamed-vm"
+    assert called_spec.description == "New description"
+    assert called_spec.comment == "New comment"
+    assert called_spec.delete_protected is True
+    assert called_spec.memory_policy.guaranteed == 2048 * (1024**2)
+    assert called_spec.memory_policy.max == 8192 * (1024**2)
+    assert called_spec.custom_cpu_model == "Haswell-noTSX"
+
+
+def test_update_vm_cluster_migration_running_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "ovirt_mcp.tools.guards.get_config",
+        lambda: OvirtConfig(mcp_read_only=False, mcp_safe_mode=False),
+    )
+    mock_client, _, _ = _setup_mock_vm(status_str="up")
+
+    with (
+        patch("ovirt_mcp.tools.compute.get_client", return_value=mock_client),
+        pytest.raises(OvirtValidationError, match=r"Current status is 'up'.*states: 'down'"),
+    ):
+        update_vm_tool("test-vm", cluster="TargetCluster")
+
+
+def test_update_vm_cluster_migration_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "ovirt_mcp.tools.guards.get_config",
+        lambda: OvirtConfig(mcp_read_only=False, mcp_safe_mode=False),
+    )
+    mock_client, mock_vm_service, mock_vm = _setup_mock_vm(status_str="down")
+    mock_cl = MagicMock(id="cl-uuid-2")
+    mock_cl.name = "TargetCluster"
+    mock_client.find_resource_by_id_or_name.side_effect = lambda svc, name_or_id, kind: (
+        mock_cl if kind == "cluster" else mock_vm
+    )
+    mock_updated = MagicMock()
+    mock_updated.name = "test-vm"
+    mock_updated.memory = 2048 * (1024**2)
+    mock_updated.cpu.topology.cores = 1
+    mock_updated.cpu.topology.sockets = 1
+    mock_updated.high_availability.enabled = False
+    mock_vm_service.update.return_value = mock_updated
+
+    with patch("ovirt_mcp.tools.compute.get_client", return_value=mock_client):
+        res = update_vm_tool("test-vm", cluster="TargetCluster")
+
+    assert res.cluster == "TargetCluster"
+    mock_vm_service.update.assert_called_once()
+    called_spec = mock_vm_service.update.call_args[0][0]
+    assert called_spec.cluster.id == "cl-uuid-2"
+
+
+def test_update_vm_guaranteed_memory_exceeds_memory_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "ovirt_mcp.tools.guards.get_config",
+        lambda: OvirtConfig(mcp_read_only=False, mcp_safe_mode=False),
+    )
+    mock_client, _, _ = _setup_mock_vm()
+    with (
+        patch("ovirt_mcp.tools.compute.get_client", return_value=mock_client),
+        pytest.raises(
+            OvirtValidationError, match=r"Guaranteed memory.*cannot exceed assigned VM memory"
+        ),
+    ):
+        update_vm_tool("test-vm", memory_mb=2048, memory_guaranteed_mb=4096)
+
+
+def test_update_vm_max_memory_less_than_memory_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "ovirt_mcp.tools.guards.get_config",
+        lambda: OvirtConfig(mcp_read_only=False, mcp_safe_mode=False),
+    )
+    mock_client, _, _ = _setup_mock_vm()
+    with (
+        patch("ovirt_mcp.tools.compute.get_client", return_value=mock_client),
+        pytest.raises(
+            OvirtValidationError, match=r"Max memory.*cannot be less than assigned VM memory"
+        ),
+    ):
+        update_vm_tool("test-vm", memory_mb=4096, memory_max_mb=2048)
+
+
+def test_update_vm_max_vcpus_exceeded_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "ovirt_mcp.tools.guards.get_config",
+        lambda: OvirtConfig(mcp_read_only=False, mcp_safe_mode=False),
+    )
+    mock_client, _, _ = _setup_mock_vm()
+    with (
+        patch("ovirt_mcp.tools.compute.get_client", return_value=mock_client),
+        pytest.raises(
+            OvirtValidationError,
+            match=r"exceeds the maximum supported topology limit of 512 vCPUs",
+        ),
+    ):
+        update_vm_tool("test-vm", cpu_cores=32, cpu_sockets=32)
+
+
 # ── GRAPHICS CONSOLES TESTS ───────────────────────────────────────────────────
 
 

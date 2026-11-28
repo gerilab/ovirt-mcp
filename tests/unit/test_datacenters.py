@@ -2,6 +2,9 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from ovirt_mcp.client.exceptions import OvirtValidationError
 from ovirt_mcp.models.datacenter import (
     DataCenterDetail,
     DataCenterSummary,
@@ -9,6 +12,7 @@ from ovirt_mcp.models.datacenter import (
 from ovirt_mcp.tools.datacenters import (
     get_datacenter_tool,
     list_datacenters_tool,
+    update_datacenter_tool,
 )
 
 
@@ -90,3 +94,75 @@ def test_get_datacenter_success() -> None:
     assert res.clusters == ["DefaultCluster"]
     assert res.storage_domains == ["Data"]
     assert res.networks == ["ovirtmgmt"]
+
+
+def test_update_datacenter_tool_success() -> None:
+    mock_client = MagicMock()
+    mock_dc = MagicMock(id="dc-uuid-1", name="DefaultDC")
+    mock_client.find_resource_by_id_or_name.return_value = mock_dc
+    mock_dcs_svc = mock_client.get_connection().system_service().data_centers_service()
+    mock_dc_svc = mock_dcs_svc.data_center_service.return_value
+
+    with (
+        patch("ovirt_mcp.tools.datacenters.get_client", return_value=mock_client),
+        patch("ovirt_mcp.tools.datacenters.get_datacenter_tool") as mock_get_dc,
+    ):
+        mock_get_dc.return_value = DataCenterDetail(
+            id="dc-uuid-1",
+            name="RenamedDC",
+            description="Updated DC",
+            status="up",
+            storage_type="shared",
+            compatibility_version="4.7",
+            quota_mode="audit",
+        )
+        res = update_datacenter_tool(
+            "DefaultDC",
+            name="RenamedDC",
+            description="Updated DC",
+            comment="Test comment",
+            quota_mode="audit",
+            compatibility_version="4.7",
+            mac_pool_id="mac-01",
+        )
+        assert res.name == "RenamedDC"
+        assert res.quota_mode == "audit"
+        mock_dc_svc.update.assert_called_once()
+        called_spec = mock_dc_svc.update.call_args[0][0]
+        assert called_spec.name == "RenamedDC"
+        assert called_spec.description == "Updated DC"
+        assert called_spec.comment == "Test comment"
+
+
+def test_update_datacenter_tool_no_fields() -> None:
+    mock_client = MagicMock()
+    mock_dc = MagicMock(id="dc-uuid-1", name="DefaultDC")
+    mock_client.find_resource_by_id_or_name.return_value = mock_dc
+
+    with (
+        patch("ovirt_mcp.tools.datacenters.get_client", return_value=mock_client),
+        pytest.raises(OvirtValidationError, match="At least one Data Center attribute"),
+    ):
+        update_datacenter_tool("DefaultDC")
+
+
+def test_update_datacenter_tool_dry_run() -> None:
+    mock_client = MagicMock()
+    mock_dc = MagicMock(id="dc-uuid-1", name="DefaultDC")
+    mock_client.find_resource_by_id_or_name.return_value = mock_dc
+    mock_dcs_svc = mock_client.get_connection().system_service().data_centers_service()
+    mock_dc_svc = mock_dcs_svc.data_center_service.return_value
+
+    with (
+        patch("ovirt_mcp.tools.datacenters.get_client", return_value=mock_client),
+        patch("ovirt_mcp.tools.datacenters.get_datacenter_tool") as mock_get_dc,
+    ):
+        mock_get_dc.return_value = DataCenterDetail(
+            id="dc-uuid-1",
+            name="DefaultDC",
+            status="up",
+            storage_type="shared",
+        )
+        res = update_datacenter_tool("DefaultDC", name="NewName", dry_run=True)
+        assert res.id == "dc-uuid-1"
+        mock_dc_svc.update.assert_not_called()

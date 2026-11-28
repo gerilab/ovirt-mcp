@@ -86,6 +86,50 @@ class ClusterSchedulingPolicy(BaseModel):
         default_factory=dict,
         description="Configured scheduling policy properties (e.g. HighUtilization, LowUtilization, CpuOverCommitDurationMinutes).",
     )
+    property_specs: dict[str, dict[str, str]] = Field(
+        default_factory=dict,
+        description="Metadata describing units (percentage, ratio, minutes, count), descriptions, and examples for properties.",
+    )
+
+
+class SchedulingPolicySummary(BaseModel):
+    """Summary of a cluster workload scheduling policy."""
+
+    id: str = Field(description="UUID of the scheduling policy.")
+    name: str = Field(
+        description="Name of the scheduling policy (e.g. 'evenly_distributed', 'power_saving', 'none')."
+    )
+    description: str | None = Field(
+        default=None, description="Description of the scheduling policy."
+    )
+    is_default: bool = Field(
+        default=False, description="Whether this is the default system policy."
+    )
+    is_locked: bool = Field(
+        default=False, description="Whether this policy is a built-in locked system policy."
+    )
+    properties: dict[str, str] = Field(
+        default_factory=dict,
+        description="Default policy properties and threshold values (e.g. HighUtilization, LowUtilization).",
+    )
+
+
+class SchedulingPolicyDetail(SchedulingPolicySummary):
+    """Detailed technical configuration of a scheduling policy."""
+
+    filters: list[str] = Field(
+        default_factory=list, description="Assigned filter policy unit names or IDs."
+    )
+    weights: list[str] = Field(
+        default_factory=list, description="Assigned weight policy unit names or IDs."
+    )
+    balances: list[str] = Field(
+        default_factory=list, description="Assigned balance policy unit names or IDs."
+    )
+    property_specs: dict[str, dict[str, str]] = Field(
+        default_factory=dict,
+        description="Metadata describing units (percentage, ratio, minutes, count), descriptions, and examples for properties.",
+    )
 
 
 class ClusterFencingPolicy(BaseModel):
