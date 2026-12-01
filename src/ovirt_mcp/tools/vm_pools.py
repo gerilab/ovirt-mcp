@@ -182,6 +182,7 @@ def create_vm_pool_tool(
     description: str | None = None,
     pool_type: str = "automatic",
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmPoolResult:
     """Create a new Virtual Machine Pool from a template on a cluster.
 
@@ -197,6 +198,7 @@ def create_vm_pool_tool(
         description: Optional pool description.
         pool_type: 'automatic' (stateless refresh upon return) or 'manual'.
         confirm: Confirmation flag required in safe mode.
+        dry_run: If True, validates parameters without creating the pool.
 
     Returns:
         VmPoolResult with creation details.
@@ -211,10 +213,13 @@ def create_vm_pool_tool(
             f"Prestarted VMs ({prestarted_vms}) must be between 0 and pool size ({size})."
         )
 
-    require_destructive_confirmation(
-        f"create VM pool '{clean_name}' (size: {size}, template: '{template}', cluster: '{cluster}')",
-        confirmed=confirm,
-    )
+    if not dry_run:
+        require_destructive_confirmation(
+            f"create VM pool '{clean_name}' (size: {size}, template: '{template}', cluster: '{cluster}')",
+            confirmed=confirm,
+        )
+    else:
+        require_mutation_allowed("create_vm_pool")
 
     client = get_client()
     system_service = client.get_connection().system_service()
@@ -229,6 +234,27 @@ def create_vm_pool_tool(
     sdk_type = (
         sdk_types.VmPoolType.AUTOMATIC if clean_type == "automatic" else sdk_types.VmPoolType.MANUAL
     )
+
+    if dry_run:
+        audit_log(
+            "create_vm_pool",
+            clean_name,
+            {
+                "cluster": str(cluster_obj.name),
+                "template": str(template_obj.name),
+                "size": size,
+                "dry_run": True,
+            },
+            "SUCCESS",
+        )
+        return VmPoolResult(
+            success=True,
+            action="create",
+            pool_id="00000000-0000-0000-0000-000000000000",
+            pool_name=clean_name,
+            dry_run=True,
+            message=f"[DRY RUN] VM pool '{clean_name}' creation validated in cluster '{cluster_obj.name}' with template '{template_obj.name}' (size: {size}).",
+        )
 
     pool_spec = sdk_types.VmPool(
         name=clean_name,
@@ -264,6 +290,7 @@ def create_vm_pool_tool(
         action="create",
         pool_id=pool_id,
         pool_name=clean_name,
+        dry_run=False,
         message=f"VM pool '{clean_name}' successfully created with {size} virtual machine(s).",
     )
 
@@ -275,6 +302,7 @@ def update_vm_pool_tool(
     max_user_vms: int | None = None,
     description: str | None = None,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmPoolResult:
     """Update Virtual Machine Pool capacity, prestarted standby count, or description.
 
@@ -284,15 +312,14 @@ def update_vm_pool_tool(
         prestarted_vms: New number of prestarted standby VMs.
         max_user_vms: New maximum VMs per user.
         description: New description.
-        confirm: Confirmation flag required in safe mode when altering capacity (size).
+        confirm: Confirmation flag required in safe mode.
+        dry_run: If True, validates parameters without updating the pool.
 
     Returns:
         VmPoolResult with outcome details.
     """
-    if size is not None:
-        require_destructive_confirmation(
-            f"update VM pool '{name_or_id}' size to {size}", confirmed=confirm
-        )
+    if not dry_run:
+        require_destructive_confirmation(f"update VM pool '{name_or_id}'", confirmed=confirm)
     else:
         require_mutation_allowed("update_vm_pool")
 
@@ -317,6 +344,22 @@ def update_vm_pool_tool(
     if description is not None:
         update_spec.description = description.strip()
 
+    if dry_run:
+        audit_log(
+            "update_vm_pool",
+            pool_name,
+            {"pool_id": pool_id, "size": size, "dry_run": True},
+            "SUCCESS",
+        )
+        return VmPoolResult(
+            success=True,
+            action="update",
+            pool_id=pool_id,
+            pool_name=pool_name,
+            dry_run=True,
+            message=f"[DRY RUN] VM pool '{pool_name}' update validated successfully.",
+        )
+
     try:
         pool_service.update(update_spec)
     except Exception as exc:
@@ -329,6 +372,7 @@ def update_vm_pool_tool(
         action="update",
         pool_id=pool_id,
         pool_name=pool_name,
+        dry_run=False,
         message=f"VM pool '{pool_name}' successfully updated.",
     )
 
@@ -336,6 +380,7 @@ def update_vm_pool_tool(
 def delete_vm_pool_tool(
     name_or_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmPoolResult:
     """Delete a Virtual Machine Pool from oVirt / OLVM.
 
@@ -344,11 +389,15 @@ def delete_vm_pool_tool(
     Args:
         name_or_id: VM Pool name or UUID to remove.
         confirm: Confirmation flag required in safe mode.
+        dry_run: If True, validates pool existence without deleting it.
 
     Returns:
         VmPoolResult with outcome details.
     """
-    require_destructive_confirmation(f"delete VM pool '{name_or_id}'", confirmed=confirm)
+    if not dry_run:
+        require_destructive_confirmation(f"delete VM pool '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("delete_vm_pool")
 
     client = get_client()
     system_service = client.get_connection().system_service()
@@ -357,6 +406,17 @@ def delete_vm_pool_tool(
     pool = client.find_resource_by_id_or_name(pools_service, name_or_id, "vm_pool")
     pool_id = str(pool.id)
     pool_name = str(getattr(pool, "name", pool_id))
+
+    if dry_run:
+        audit_log("delete_vm_pool", pool_name, {"pool_id": pool_id, "dry_run": True}, "SUCCESS")
+        return VmPoolResult(
+            success=True,
+            action="delete",
+            pool_id=pool_id,
+            pool_name=pool_name,
+            dry_run=True,
+            message=f"[DRY RUN] VM pool '{pool_name}' deletion validated successfully.",
+        )
 
     try:
         pools_service.pool_service(pool_id).remove()
@@ -370,20 +430,30 @@ def delete_vm_pool_tool(
         action="delete",
         pool_id=pool_id,
         pool_name=pool_name,
+        dry_run=False,
         message=f"VM pool '{pool_name}' successfully deleted.",
     )
 
 
-def allocate_vm_pool_vm_tool(name_or_id: str) -> VmPoolResult:
+def allocate_vm_pool_vm_tool(
+    name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> VmPoolResult:
     """Acquire and allocate an available virtual machine from a VM Pool for the requesting user.
 
     Args:
         name_or_id: VM Pool name or UUID.
+        confirm: Confirmation flag required in Safe Mode.
+        dry_run: If True, validates pool existence without allocating a VM.
 
     Returns:
         VmPoolResult with allocated virtual machine details.
     """
-    require_mutation_allowed("allocate_vm_pool_vm")
+    if not dry_run:
+        require_destructive_confirmation(f"allocate VM from pool '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("allocate_vm_pool_vm")
 
     client = get_client()
     system_service = client.get_connection().system_service()
@@ -392,6 +462,21 @@ def allocate_vm_pool_vm_tool(name_or_id: str) -> VmPoolResult:
     pool = client.find_resource_by_id_or_name(pools_service, name_or_id, "vm_pool")
     pool_id = str(pool.id)
     pool_name = str(getattr(pool, "name", pool_id))
+
+    if dry_run:
+        audit_log(
+            "allocate_vm_pool_vm", pool_name, {"pool_id": pool_id, "dry_run": True}, "SUCCESS"
+        )
+        return VmPoolResult(
+            success=True,
+            action="allocate_vm",
+            pool_id=pool_id,
+            pool_name=pool_name,
+            allocated_vm_id="00000000-0000-0000-0000-000000000000",
+            allocated_vm_name="dry-run-allocated-vm",
+            dry_run=True,
+            message=f"[DRY RUN] VM allocation from pool '{pool_name}' validated successfully.",
+        )
 
     try:
         allocated_vm = pools_service.pool_service(pool_id).allocate_vm()
@@ -419,5 +504,6 @@ def allocate_vm_pool_vm_tool(name_or_id: str) -> VmPoolResult:
         pool_name=pool_name,
         allocated_vm_id=vm_id,
         allocated_vm_name=vm_name,
+        dry_run=False,
         message=f"Virtual machine '{vm_name}' successfully allocated from pool '{pool_name}'.",
     )

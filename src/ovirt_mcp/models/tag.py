@@ -23,6 +23,7 @@ class TagAssignmentResult(BaseModel):
     entity_type: str = Field(description="Entity type ('vm', 'host', or 'user')")
     action: str = Field(description="Action executed ('assign' or 'unassign')")
     message: str = Field(description="Human-readable outcome description")
+    dry_run: bool = Field(default=False, description="Whether the operation was a dry run")
 
 
 class TagResult(BaseModel):
@@ -33,3 +34,4 @@ class TagResult(BaseModel):
     tag_name: str = Field(description="Tag name")
     action: str = Field(description="Action executed ('create' or 'delete')")
     message: str = Field(description="Human-readable outcome description")
+    dry_run: bool = Field(default=False, description="Whether the operation was a dry run")

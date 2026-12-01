@@ -125,8 +125,6 @@ def test_delete_host_bond_safe_mode_guard() -> None:
     with (
         patch("ovirt_mcp.config.get_config", return_value=mock_cfg),
         patch("ovirt_mcp.tools.guards.get_config", return_value=mock_cfg),
-        pytest.raises(
-            OvirtValidationError, match="Operation 'ovirt_host_bond_delete' is destructive"
-        ),
+        pytest.raises(OvirtValidationError, match="is destructive or state-mutating"),
     ):
         delete_host_bond_tool("olvmhost002", "bond0", confirm=False)

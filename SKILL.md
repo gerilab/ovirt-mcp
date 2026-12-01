@@ -28,12 +28,18 @@ When working on this repository, you act as a **Senior Virtualization Infrastruc
 
 ---
 
-## 2. Four-Tier Safety Model & Mandatory Pre-flight Status Guards
+## 2. Four-Tier Safety Model, Universal Mutation Safety & Mandatory Pre-flight Guards
 
 Every tool modifying hypervisor state must adhere to the four-tier security architecture:
 1. **Tier 1 (Engine Floor):** oVirt AAA role boundaries (e.g. `ReadOnlyAdmin` blocks all engine writes).
 2. **Tier 2 (Read-Only Gate):** When `MCP_READ_ONLY=true`, locally abort all mutating operations.
-3. **Tier 3 (Safe Mode Gate):** When `MCP_SAFE_MODE=true` (default), require explicit `confirm=True` for destructive actions. Support `dry_run=True` simulation where applicable.
+3. **Tier 3 (Safe Mode Gate & Universal Mutation Safety):** 
+   - When `MCP_SAFE_MODE=true` (default), require explicit confirmation (`confirm=True`) for **ALL mutating tools** (operations that create, update, delete, attach, detach, start, stop, restart, reset, migrate, or alter cluster/host/VM/storage state).
+   - In enterprise virtualization, seemingly harmless configuration changes (e.g. cluster scheduling policies, VLAN tagging, memory limits, affinity groups) can trigger catastrophic indirect failures (host fencing/shutdowns, VM migration storms, network partitioning).
+   - Therefore, **EVERY mutating tool MUST accept `confirm: bool = False` AND `dry_run: bool = False`**:
+     - `dry_run=True`: Executes all Pre-flight Status Guards, parameter validations, ID resolutions, and simulated outcomes safely without requiring `confirm=True` and without dispatching modifying API calls to the oVirt engine.
+     - `dry_run=False` (default): If `MCP_SAFE_MODE=true`, execution is strictly blocked unless `confirm=True` is explicitly passed.
+   - **Exemption:** Pure read-only queries (`_list`, `_get`, `_stats`, `_events`, `_ticket`, `_file`, `_check`, `_discover`) are exempt from `confirm` and `dry_run`.
 4. **Tier 4 (Pre-flight Status Guards):** **MANDATORY for all state-dependent mutations.**
 
 ### Implementing Pre-flight Guards (`src/ovirt_mcp/tools/guards.py`)

@@ -69,6 +69,8 @@ def create_tag_tool(
     name: str,
     description: str | None = None,
     parent: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagResult:
     """Create a new inventory tag in oVirt / OLVM.
 
@@ -76,11 +78,16 @@ def create_tag_tool(
         name: Name for the new tag.
         description: Optional descriptive text.
         parent: Optional parent tag name or UUID to create a hierarchical nested tag.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate tag creation without creating it.
 
     Returns:
         TagResult with creation outcome.
     """
-    require_mutation_allowed("ovirt_tag_create")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_tag_create", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_tag_create")
 
     name = name.strip()
     if not name:
@@ -102,6 +109,17 @@ def create_tag_tool(
     if parent:
         parent_tag = client.find_resource_by_id_or_name(tags_svc, parent, "tag")
         parent_id = str(parent_tag.id)
+
+    if dry_run:
+        audit_log("ovirt_tag_create", name, {"parent": parent, "dry_run": True}, "SUCCESS")
+        return TagResult(
+            success=True,
+            tag_id="dry-run-tag-id",
+            tag_name=name,
+            action="create",
+            message=f"[DRY RUN] Inventory tag '{name}' creation validated.",
+            dry_run=True,
+        )
 
     tag_spec = sdk_types.Tag(
         name=name,
@@ -134,6 +152,7 @@ def create_tag_tool(
 def delete_tag_tool(
     name_or_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagResult:
     """Delete an inventory tag from oVirt / OLVM.
 
@@ -142,12 +161,15 @@ def delete_tag_tool(
     Args:
         name_or_id: Tag name or UUID.
         confirm: Confirmation flag required in safe-mode.
+        dry_run: If True, validate tag deletion without deleting it.
 
     Returns:
         TagResult with deletion outcome.
     """
-    require_destructive_confirmation("ovirt_tag_delete", confirm)
-    require_mutation_allowed("ovirt_tag_delete")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_tag_delete", confirm)
+    else:
+        require_mutation_allowed("ovirt_tag_delete")
 
     client = get_client()
     conn = client.get_connection()
@@ -161,6 +183,17 @@ def delete_tag_tool(
         raise OvirtValidationError(
             f"Cannot delete system root tag '{t_name}' ({t_id}).",
             details={"tag_id": t_id, "tag_name": t_name},
+        )
+
+    if dry_run:
+        audit_log("ovirt_tag_delete", t_name, {"tag_id": t_id, "dry_run": True}, "SUCCESS")
+        return TagResult(
+            success=True,
+            tag_id=t_id,
+            tag_name=t_name,
+            action="delete",
+            message=f"[DRY RUN] Inventory tag '{t_name}' ({t_id}) deletion validated.",
+            dry_run=True,
         )
 
     try:
@@ -186,17 +219,24 @@ def delete_tag_tool(
 def assign_vm_tag_tool(
     vm_name_or_id: str,
     tag_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagAssignmentResult:
     """Assign an inventory tag to a virtual machine.
 
     Args:
         vm_name_or_id: Name or UUID of the virtual machine.
         tag_name_or_id: Name or UUID of the tag to assign.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate tag assignment without modifying the VM.
 
     Returns:
         TagAssignmentResult with assignment outcome.
     """
-    require_mutation_allowed("ovirt_vm_tag_assign")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_vm_tag_assign", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_vm_tag_assign")
 
     client = get_client()
     conn = client.get_connection()
@@ -221,7 +261,27 @@ def assign_vm_tag_tool(
                 entity_type="vm",
                 action="assign",
                 message=f"Tag '{tag.name}' is already assigned to VM '{vm.name}'.",
+                dry_run=dry_run,
             )
+
+    if dry_run:
+        audit_log(
+            "ovirt_vm_tag_assign",
+            str(tag.name),
+            {"vm_id": str(vm.id), "tag_id": str(tag.id), "dry_run": True},
+            "SUCCESS",
+        )
+        return TagAssignmentResult(
+            success=True,
+            tag_id=str(tag.id),
+            tag_name=str(tag.name),
+            entity_id=str(vm.id),
+            entity_name=str(vm.name),
+            entity_type="vm",
+            action="assign",
+            message=f"[DRY RUN] Tag '{tag.name}' assignment to VM '{vm.name}' validated.",
+            dry_run=True,
+        )
 
     try:
         vm_tags_svc.add(sdk_types.Tag(id=tag.id))
@@ -256,17 +316,24 @@ def assign_vm_tag_tool(
 def unassign_vm_tag_tool(
     vm_name_or_id: str,
     tag_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagAssignmentResult:
     """Unassign an inventory tag from a virtual machine.
 
     Args:
         vm_name_or_id: Name or UUID of the virtual machine.
         tag_name_or_id: Name or UUID of the tag to detach.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate tag unassignment without modifying the VM.
 
     Returns:
         TagAssignmentResult with unassignment outcome.
     """
-    require_mutation_allowed("ovirt_vm_tag_unassign")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_vm_tag_unassign", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_vm_tag_unassign")
 
     client = get_client()
     conn = client.get_connection()
@@ -278,6 +345,25 @@ def unassign_vm_tag_tool(
     tag = client.find_resource_by_id_or_name(tags_svc, tag_name_or_id, "tag")
 
     vm_tags_svc = vms_svc.vm_service(vm.id).tags_service()
+
+    if dry_run:
+        audit_log(
+            "ovirt_vm_tag_unassign",
+            str(tag.name),
+            {"vm_id": str(vm.id), "tag_id": str(tag.id), "dry_run": True},
+            "SUCCESS",
+        )
+        return TagAssignmentResult(
+            success=True,
+            tag_id=str(tag.id),
+            tag_name=str(tag.name),
+            entity_id=str(vm.id),
+            entity_name=str(vm.name),
+            entity_type="vm",
+            action="unassign",
+            message=f"[DRY RUN] Tag '{tag.name}' unassignment from VM '{vm.name}' validated.",
+            dry_run=True,
+        )
 
     try:
         vm_tags_svc.tag_service(tag.id).remove()
@@ -315,17 +401,24 @@ def unassign_vm_tag_tool(
 def assign_host_tag_tool(
     host_name_or_id: str,
     tag_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagAssignmentResult:
     """Assign an inventory tag to a hypervisor host.
 
     Args:
         host_name_or_id: Name or UUID of the hypervisor host.
         tag_name_or_id: Name or UUID of the tag to assign.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate tag assignment without modifying the host.
 
     Returns:
         TagAssignmentResult with assignment outcome.
     """
-    require_mutation_allowed("ovirt_host_tag_assign")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_host_tag_assign", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_host_tag_assign")
 
     client = get_client()
     conn = client.get_connection()
@@ -350,7 +443,27 @@ def assign_host_tag_tool(
                 entity_type="host",
                 action="assign",
                 message=f"Tag '{tag.name}' is already assigned to host '{host.name}'.",
+                dry_run=dry_run,
             )
+
+    if dry_run:
+        audit_log(
+            "ovirt_host_tag_assign",
+            str(tag.name),
+            {"host_id": str(host.id), "tag_id": str(tag.id), "dry_run": True},
+            "SUCCESS",
+        )
+        return TagAssignmentResult(
+            success=True,
+            tag_id=str(tag.id),
+            tag_name=str(tag.name),
+            entity_id=str(host.id),
+            entity_name=str(host.name),
+            entity_type="host",
+            action="assign",
+            message=f"[DRY RUN] Tag '{tag.name}' assignment to host '{host.name}' validated.",
+            dry_run=True,
+        )
 
     try:
         host_tags_svc.add(sdk_types.Tag(id=tag.id))
@@ -388,17 +501,24 @@ def assign_host_tag_tool(
 def unassign_host_tag_tool(
     host_name_or_id: str,
     tag_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagAssignmentResult:
     """Unassign an inventory tag from a hypervisor host.
 
     Args:
         host_name_or_id: Name or UUID of the hypervisor host.
         tag_name_or_id: Name or UUID of the tag to detach.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate tag unassignment without modifying the host.
 
     Returns:
         TagAssignmentResult with unassignment outcome.
     """
-    require_mutation_allowed("ovirt_host_tag_unassign")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_host_tag_unassign", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_host_tag_unassign")
 
     client = get_client()
     conn = client.get_connection()
@@ -410,6 +530,25 @@ def unassign_host_tag_tool(
     tag = client.find_resource_by_id_or_name(tags_svc, tag_name_or_id, "tag")
 
     host_tags_svc = hosts_svc.host_service(host.id).tags_service()
+
+    if dry_run:
+        audit_log(
+            "ovirt_host_tag_unassign",
+            str(tag.name),
+            {"host_id": str(host.id), "tag_id": str(tag.id), "dry_run": True},
+            "SUCCESS",
+        )
+        return TagAssignmentResult(
+            success=True,
+            tag_id=str(tag.id),
+            tag_name=str(tag.name),
+            entity_id=str(host.id),
+            entity_name=str(host.name),
+            entity_type="host",
+            action="unassign",
+            message=f"[DRY RUN] Tag '{tag.name}' unassignment from host '{host.name}' validated.",
+            dry_run=True,
+        )
 
     try:
         host_tags_svc.tag_service(tag.id).remove()
@@ -494,17 +633,24 @@ def list_user_tags_tool(user_name_or_id: str) -> list[TagSummary]:
 def assign_user_tag_tool(
     user_name_or_id: str,
     tag_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagAssignmentResult:
     """Assign an inventory tag to an oVirt / OLVM user.
 
     Args:
         user_name_or_id: Username or UUID of the user.
         tag_name_or_id: Name or UUID of the tag to assign.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate tag assignment without modifying the user.
 
     Returns:
         TagAssignmentResult with assignment outcome.
     """
-    require_mutation_allowed("ovirt_user_tag_assign")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_user_tag_assign", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_user_tag_assign")
 
     client = get_client()
     conn = client.get_connection()
@@ -530,7 +676,27 @@ def assign_user_tag_tool(
                 entity_type="user",
                 action="assign",
                 message=f"Tag '{tag.name}' is already assigned to user '{user_display}'.",
+                dry_run=dry_run,
             )
+
+    if dry_run:
+        audit_log(
+            "ovirt_user_tag_assign",
+            str(tag.name),
+            {"user_id": str(user.id), "tag_id": str(tag.id), "dry_run": True},
+            "SUCCESS",
+        )
+        return TagAssignmentResult(
+            success=True,
+            tag_id=str(tag.id),
+            tag_name=str(tag.name),
+            entity_id=str(user.id),
+            entity_name=user_display,
+            entity_type="user",
+            action="assign",
+            message=f"[DRY RUN] Tag '{tag.name}' assignment to user '{user_display}' validated.",
+            dry_run=True,
+        )
 
     try:
         user_tags_svc.add(sdk_types.Tag(id=tag.id))
@@ -568,17 +734,24 @@ def assign_user_tag_tool(
 def unassign_user_tag_tool(
     user_name_or_id: str,
     tag_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagAssignmentResult:
     """Unassign an inventory tag from an oVirt / OLVM user.
 
     Args:
         user_name_or_id: Username or UUID of the user.
         tag_name_or_id: Name or UUID of the tag to unassign.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate tag unassignment without modifying the user.
 
     Returns:
         TagAssignmentResult with unassignment outcome.
     """
-    require_mutation_allowed("ovirt_user_tag_unassign")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_user_tag_unassign", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_user_tag_unassign")
 
     client = get_client()
     conn = client.get_connection()
@@ -591,6 +764,25 @@ def unassign_user_tag_tool(
 
     user_display = str(getattr(user, "user_name", getattr(user, "name", user.id)))
     user_tags_svc = users_svc.user_service(user.id).tags_service()
+
+    if dry_run:
+        audit_log(
+            "ovirt_user_tag_unassign",
+            str(tag.name),
+            {"user_id": str(user.id), "tag_id": str(tag.id), "dry_run": True},
+            "SUCCESS",
+        )
+        return TagAssignmentResult(
+            success=True,
+            tag_id=str(tag.id),
+            tag_name=str(tag.name),
+            entity_id=str(user.id),
+            entity_name=user_display,
+            entity_type="user",
+            action="unassign",
+            message=f"[DRY RUN] Tag '{tag.name}' unassignment from user '{user_display}' validated.",
+            dry_run=True,
+        )
 
     try:
         user_tags_svc.tag_service(tag.id).remove()

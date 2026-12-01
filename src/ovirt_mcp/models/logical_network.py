@@ -48,3 +48,4 @@ class LogicalNetworkResult(BaseModel):
     data_center_name: str = Field(description="Parent Data Center name")
     action: str = Field(description="Action executed: 'create' or 'delete'")
     message: str = Field(description="Human-readable outcome description")
+    dry_run: bool = Field(default=False, description="Whether the operation was a dry run")

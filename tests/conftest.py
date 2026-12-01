@@ -1,6 +1,12 @@
 """Pytest fixtures and configuration."""
 
+import os
+
 import pytest
+
+# Ensure test runner defaults to non-blocking safe mode for standard business logic tests;
+# safe-mode enforcement is explicitly tested via monkeypatching in dedicated test cases.
+os.environ.setdefault("MCP_SAFE_MODE", "false")
 
 from ovirt_mcp.config import OvirtConfig
 

@@ -180,3 +180,28 @@ def test_create_vm_sdk_error() -> None:
     ):
         create_vm_tool(name="new-vm", cluster="ProdCluster")
     assert "Storage domain out of space" in str(exc_info.value)
+
+
+def test_create_vm_dry_run() -> None:
+    """Test VM creation with dry_run=True returns simulated result without SDK add call."""
+    mock_client = MagicMock()
+    mock_conn = MagicMock()
+    mock_system = MagicMock()
+    mock_vms_service = MagicMock()
+
+    mock_system.vms_service.return_value = mock_vms_service
+    mock_conn.system_service.return_value = mock_system
+    mock_client.get_connection.return_value = mock_conn
+
+    mock_cluster = MagicMock(id="cl-1", name="ProdCluster")
+    mock_template = MagicMock(id="tmpl-1", name="Blank")
+    mock_client.find_resource_by_id_or_name.side_effect = [mock_cluster, mock_template]
+
+    with patch("ovirt_mcp.tools.vms.get_client", return_value=mock_client):
+        res = create_vm_tool(name="dry-vm", cluster="ProdCluster", dry_run=True)
+
+    assert isinstance(res, VmCreateResult)
+    assert res.success is True
+    assert res.dry_run is True
+    assert "[DRY RUN]" in res.message
+    mock_vms_service.add.assert_not_called()

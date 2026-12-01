@@ -35,6 +35,7 @@ class VmNicResult(BaseModel):
     nic_name: str = Field(description="Name of the vNIC device")
     mac_address: str | None = Field(default=None, description="MAC address of the vNIC")
     message: str = Field(description="Human-readable outcome description")
+    dry_run: bool = Field(default=False, description="Whether the operation was a dry run")
 
 
 class VnicProfileInfo(BaseModel):

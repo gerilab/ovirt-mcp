@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ovirt_mcp.client.exceptions import OvirtValidationError
+from ovirt_mcp.config import OvirtConfig
 from ovirt_mcp.models.cluster import (
     ClusterDetail,
     ClusterSummary,
@@ -437,3 +438,28 @@ def test_validate_scheduling_policy_properties_invalid_duration() -> None:
         match=r"CpuOverCommitDurationMinutes must be a positive integer in minutes",
     ):
         validate_scheduling_policy_properties({"CpuOverCommitDurationMinutes": "0"})
+
+
+def test_update_cluster_tool_safe_mode_unconfirmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "ovirt_mcp.tools.guards.get_config",
+        lambda: OvirtConfig(mcp_read_only=False, mcp_safe_mode=True),
+    )
+    ctx = _setup_mock_cluster_context()
+    with patch("ovirt_mcp.tools.clusters.get_client", return_value=ctx["client"]):
+        with pytest.raises(OvirtValidationError) as exc:
+            update_cluster_tool(name_or_id="ProdCluster", description="test", confirm=False)
+        assert "safe mode is enabled" in str(exc.value)
+
+
+def test_update_cluster_tool_dry_run() -> None:
+    ctx = _setup_mock_cluster_context()
+    with patch("ovirt_mcp.tools.clusters.get_client", return_value=ctx["client"]):
+        res = update_cluster_tool(
+            name_or_id="ProdCluster",
+            description="Simulated description",
+            dry_run=True,
+            confirm=False,
+        )
+        assert res.description == "Simulated description"
+        ctx["cluster_svc"].update.assert_not_called()

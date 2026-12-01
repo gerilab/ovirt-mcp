@@ -2,7 +2,9 @@
 
 > **Architecture Note:** This document provides the complete, authoritative parameter reference, input/output schemas, safety rules, and example responses for all **197 tools** provided by `ovirt-mcp`. For server installation, architecture, authentication, and client configuration, refer back to [README.md](README.md).
 >
-> **Lifecycle Safety & Pre-flight Guards:** All 197 tools enforce centralized **Pre-flight Status Guards** that validate target entity states and strictly prevent invalid mutations during transitional states (`saving_state`, `image_locked`, `reboot`, etc.). For comprehensive state machine documentation, visual Mermaid diagrams, and remediation guides, see [docs/STATUS_GUARDS.md](docs/STATUS_GUARDS.md).
+> **Universal Mutation Safety & Dry-Run Standard (Tier 3):** Every one of the **132 state-mutating tools** universally exposes `confirm: bool = False` (required when `MCP_SAFE_MODE=true`) and `dry_run: bool = False` (to simulate pre-flight validation with zero state changes). The **65 read-only query tools** are exempt.
+>
+> **Lifecycle Safety & Pre-flight Guards (Tier 4):** All 197 tools enforce centralized **Pre-flight Status Guards** that validate target entity states and strictly prevent invalid mutations during transitional states (`saving_state`, `image_locked`, `reboot`, etc.). For comprehensive state machine documentation, visual Mermaid diagrams, and remediation guides, see [docs/STATUS_GUARDS.md](docs/STATUS_GUARDS.md).
 
 ## Table of Contents
 

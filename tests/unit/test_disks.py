@@ -122,7 +122,9 @@ def test_attach_vm_disk_invalid_interface(monkeypatch: pytest.MonkeyPatch) -> No
 
     with patch("ovirt_mcp.tools.disks.get_client", return_value=mock_client):
         with pytest.raises(OvirtValidationError) as exc_info:
-            attach_vm_disk_tool("test-vm", disk_id="disk-1", interface="invalid_iface")
+            attach_vm_disk_tool(
+                "test-vm", disk_id="disk-1", interface="invalid_iface", confirm=True
+            )
         assert "Invalid disk interface" in str(exc_info.value)
 
 
@@ -147,6 +149,7 @@ def test_attach_vm_disk_success(monkeypatch: pytest.MonkeyPatch) -> None:
             interface="virtio",
             bootable=False,
             active=True,
+            confirm=True,
         )
 
     assert isinstance(res, VmDiskAttachmentResult)
@@ -245,6 +248,7 @@ def test_create_vm_disk_success(monkeypatch: pytest.MonkeyPatch) -> None:
             disk_format="cow",
             interface="virtio",
             wait=False,
+            confirm=True,
         )
 
     assert isinstance(res, VmDiskAttachmentResult)
@@ -287,6 +291,7 @@ def test_create_disk_floating_success(monkeypatch: pytest.MonkeyPatch) -> None:
             disk_format="cow",
             vm_name_or_id=None,
             wait=False,
+            confirm=True,
         )
 
     assert isinstance(res, DiskCreateResult)
@@ -323,6 +328,7 @@ def test_create_disk_with_vm_delegates(monkeypatch: pytest.MonkeyPatch) -> None:
             disk_name="attached_disk_01",
             vm_name_or_id="test-vm",
             wait=False,
+            confirm=True,
         )
 
     assert isinstance(res, VmDiskAttachmentResult)

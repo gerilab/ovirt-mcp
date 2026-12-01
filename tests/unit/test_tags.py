@@ -396,3 +396,106 @@ def test_unassign_user_tag_success() -> None:
     assert res.action == "unassign"
     assert res.entity_type == "user"
     mock_u_tag_svc.remove.assert_called_once()
+
+
+def test_tags_safe_mode_guards() -> None:
+    mock_cfg = OvirtConfig(
+        ovirt_url="https://olvm-engine.example.com/ovirt-engine/api",
+        ovirt_username="admin@internal",
+        ovirt_password=SecretStr("pwd"),
+        mcp_safe_mode=True,
+    )
+    with (
+        patch("ovirt_mcp.config.get_config", return_value=mock_cfg),
+        patch("ovirt_mcp.tools.guards.get_config", return_value=mock_cfg),
+    ):
+        for call in (
+            lambda: create_tag_tool("prod", confirm=False),
+            lambda: delete_tag_tool("prod", confirm=False),
+            lambda: assign_vm_tag_tool("vm-1", "prod", confirm=False),
+            lambda: unassign_vm_tag_tool("vm-1", "prod", confirm=False),
+            lambda: assign_host_tag_tool("host-1", "prod", confirm=False),
+            lambda: unassign_host_tag_tool("host-1", "prod", confirm=False),
+            lambda: assign_user_tag_tool("admin@internal", "prod", confirm=False),
+            lambda: unassign_user_tag_tool("admin@internal", "prod", confirm=False),
+        ):
+            with pytest.raises(OvirtValidationError, match="safe mode is enabled"):
+                call()
+
+
+def test_tags_dry_run_modes() -> None:
+    mock_client = MagicMock()
+    mock_conn = MagicMock()
+    mock_sys = MagicMock()
+    mock_tags_svc = MagicMock()
+    mock_vms_svc = MagicMock()
+    mock_hosts_svc = MagicMock()
+    mock_users_svc = MagicMock()
+
+    mock_client.get_connection.return_value = mock_conn
+    mock_conn.system_service.return_value = mock_sys
+    mock_sys.tags_service.return_value = mock_tags_svc
+    mock_sys.vms_service.return_value = mock_vms_svc
+    mock_sys.hosts_service.return_value = mock_hosts_svc
+    mock_sys.users_service.return_value = mock_users_svc
+
+    mock_tag = MagicMock(id="t-1")
+    mock_tag.name = "prod"
+    mock_vm = MagicMock(id="vm-1")
+    mock_vm.name = "vm-1"
+    mock_host = MagicMock(id="h-1")
+    mock_host.name = "host-1"
+    mock_user = MagicMock(id="u-1", user_name="admin@internal")
+    mock_user.name = "admin@internal"
+
+    def _find(svc: MagicMock, ident: str, res_type: str) -> MagicMock:
+        return {"tag": mock_tag, "vm": mock_vm, "host": mock_host, "user": mock_user}[res_type]
+
+    mock_client.find_resource_by_id_or_name.side_effect = _find
+
+    mock_cfg = OvirtConfig(
+        ovirt_url="https://olvm-engine.example.com/ovirt-engine/api",
+        ovirt_username="admin@internal",
+        ovirt_password=SecretStr("pwd"),
+        mcp_safe_mode=True,
+    )
+
+    with (
+        patch("ovirt_mcp.tools.tags.get_client", return_value=mock_client),
+        patch("ovirt_mcp.tools.guards.get_config", return_value=mock_cfg),
+    ):
+        mock_tags_svc.list.return_value = []
+        r1 = create_tag_tool("prod", dry_run=True)
+        assert r1.dry_run is True
+        mock_tags_svc.add.assert_not_called()
+
+        r2 = delete_tag_tool("prod", dry_run=True)
+        assert r2.dry_run is True
+        mock_tags_svc.tag_service.return_value.remove.assert_not_called()
+
+        mock_vms_svc.vm_service.return_value.tags_service.return_value.list.return_value = []
+        r3 = assign_vm_tag_tool("vm-1", "prod", dry_run=True)
+        assert r3.dry_run is True
+        mock_vms_svc.vm_service.return_value.tags_service.return_value.add.assert_not_called()
+
+        r4 = unassign_vm_tag_tool("vm-1", "prod", dry_run=True)
+        assert r4.dry_run is True
+        mock_vms_svc.vm_service.return_value.tags_service.return_value.tag_service.return_value.remove.assert_not_called()
+
+        mock_hosts_svc.host_service.return_value.tags_service.return_value.list.return_value = []
+        r5 = assign_host_tag_tool("host-1", "prod", dry_run=True)
+        assert r5.dry_run is True
+        mock_hosts_svc.host_service.return_value.tags_service.return_value.add.assert_not_called()
+
+        r6 = unassign_host_tag_tool("host-1", "prod", dry_run=True)
+        assert r6.dry_run is True
+        mock_hosts_svc.host_service.return_value.tags_service.return_value.tag_service.return_value.remove.assert_not_called()
+
+        mock_users_svc.user_service.return_value.tags_service.return_value.list.return_value = []
+        r7 = assign_user_tag_tool("admin@internal", "prod", dry_run=True)
+        assert r7.dry_run is True
+        mock_users_svc.user_service.return_value.tags_service.return_value.add.assert_not_called()
+
+        r8 = unassign_user_tag_tool("admin@internal", "prod", dry_run=True)
+        assert r8.dry_run is True
+        mock_users_svc.user_service.return_value.tags_service.return_value.tag_service.return_value.remove.assert_not_called()

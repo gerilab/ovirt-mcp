@@ -232,6 +232,7 @@ def create_datacenter_tool(
     comment: str | None = None,
     compatibility_version: str | None = None,
     quota_mode: str | None = "disabled",
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> DataCenterOperationResult:
     """Create a new Data Center in oVirt / OLVM.
@@ -243,12 +244,16 @@ def create_datacenter_tool(
         comment: Optional comment on the Data Center.
         compatibility_version: Optional compatibility version string (e.g. '4.7').
         quota_mode: Quota enforcement mode ('audit', 'enabled', 'disabled'). Default is 'disabled'.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         dry_run: If True, validates configuration without creating.
 
     Returns:
         DataCenterOperationResult with created Data Center ID and outcome.
     """
-    require_mutation_allowed("create_datacenter")
+    if not dry_run:
+        require_destructive_confirmation(f"create datacenter '{name}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("create_datacenter")
 
     client = get_client()
     conn = client.get_connection()
@@ -458,6 +463,7 @@ def update_datacenter_tool(
     compatibility_version: str | None = None,
     quota_mode: str | None = None,
     mac_pool_id: str | None = None,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> DataCenterDetail:
     """Update settings of an existing Data Center.
@@ -470,12 +476,16 @@ def update_datacenter_tool(
         compatibility_version: Optional compatibility level (e.g. '4.7').
         quota_mode: Quota enforcement mode ('disabled', 'audit', 'enabled').
         mac_pool_id: Optional UUID of the default MAC address pool.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         dry_run: If True, validates parameters without applying changes.
 
     Returns:
         Updated DataCenterDetail representation.
     """
-    require_mutation_allowed("update_datacenter")
+    if not dry_run:
+        require_destructive_confirmation(f"update datacenter '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("update_datacenter")
 
     client = get_client()
     conn = client.get_connection()

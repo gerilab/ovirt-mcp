@@ -539,6 +539,8 @@ def ovirt_storage_domain_create_nfs(
     domain_type: str = "data",
     nfs_version: str = "auto",
     description: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> StorageDomainResult:
     """Create a new NFS Storage Domain in oVirt / OLVM.
 
@@ -553,11 +555,16 @@ def ovirt_storage_domain_create_nfs(
         domain_type: Domain role: 'data', 'iso', or 'export' (default: 'data').
         nfs_version: NFS version: 'auto', 'v3', 'v4', 'v4_1', 'v4_2' (default: 'auto').
         description: Optional human-readable description.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
+        dry_run: If True, validates configuration without creating storage domain.
 
     Returns:
         StorageDomainResult with creation details and UUID.
     """
-    require_mutation_allowed("ovirt_storage_domain_create_nfs")
+    if not dry_run:
+        require_destructive_confirmation(f"create NFS storage domain '{name}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_storage_domain_create_nfs")
 
     name_clean = name.strip()
     addr_clean = address.strip()
@@ -619,6 +626,31 @@ def ovirt_storage_domain_create_nfs(
         host=sdk_types.Host(id=host.id),
     )
 
+    if dry_run:
+        audit_log(
+            "ovirt_storage_domain_create_nfs",
+            name_clean,
+            {
+                "address": addr_clean,
+                "path": path_clean,
+                "host": str(host.name),
+                "dry_run": True,
+            },
+            "SUCCESS",
+        )
+        return StorageDomainResult(
+            success=True,
+            storage_domain_id="dry-run-sd-id",
+            storage_domain_name=name_clean,
+            action="create_nfs",
+            status="unattached",
+            dry_run=True,
+            message=(
+                f"[DRY RUN] NFS Storage Domain '{name_clean}' configuration is valid and would be created "
+                f"backed by {addr_clean}:{path_clean} initialized via host '{host.name}'."
+            ),
+        )
+
     try:
         created = sds_svc.add(new_sd)
     except Exception as e:
@@ -667,17 +699,27 @@ def ovirt_storage_domain_create_nfs(
 def ovirt_storage_domain_attach(
     storage_domain_name_or_id: str,
     data_center_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> StorageDomainResult:
     """Attach a Storage Domain to a Data Center.
 
     Args:
         storage_domain_name_or_id: Name or UUID of the storage domain to attach.
         data_center_name_or_id: Name or UUID of the target Data Center.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
+        dry_run: If True, validates attachment eligibility without attaching.
 
     Returns:
         StorageDomainResult with attachment status.
     """
-    require_mutation_allowed("ovirt_storage_domain_attach")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"attach storage domain '{storage_domain_name_or_id}' to data center '{data_center_name_or_id}'",
+            confirmed=confirm,
+        )
+    else:
+        require_mutation_allowed("ovirt_storage_domain_attach")
 
     client = get_client()
     conn = client.get_connection()
@@ -706,6 +748,29 @@ def ovirt_storage_domain_attach(
                 message=f"Storage Domain '{sd.name}' is already attached to Data Center '{dc.name}'.",
             )
 
+    if dry_run:
+        audit_log(
+            "ovirt_storage_domain_attach",
+            str(sd.name),
+            {
+                "storage_domain_id": str(sd.id),
+                "data_center_id": str(dc.id),
+                "data_center_name": str(dc.name),
+                "dry_run": True,
+            },
+            "SUCCESS",
+        )
+        return StorageDomainResult(
+            success=True,
+            storage_domain_id=str(sd.id),
+            storage_domain_name=str(sd.name),
+            data_center_name=str(dc.name),
+            action="attach",
+            status="unattached",
+            dry_run=True,
+            message=f"[DRY RUN] Storage Domain '{sd.name}' is eligible to attach to Data Center '{dc.name}'.",
+        )
+
     attached_svc.add(sdk_types.StorageDomain(id=sd.id))
 
     audit_log(
@@ -732,17 +797,27 @@ def ovirt_storage_domain_attach(
 def ovirt_storage_domain_activate(
     storage_domain_name_or_id: str,
     data_center_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> StorageDomainResult:
     """Activate an attached Storage Domain in a Data Center.
 
     Args:
         storage_domain_name_or_id: Name or UUID of the storage domain.
         data_center_name_or_id: Name or UUID of the Data Center.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
+        dry_run: If True, validates activation eligibility without activating.
 
     Returns:
         StorageDomainResult with activation status.
     """
-    require_mutation_allowed("ovirt_storage_domain_activate")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"activate storage domain '{storage_domain_name_or_id}' in data center '{data_center_name_or_id}'",
+            confirmed=confirm,
+        )
+    else:
+        require_mutation_allowed("ovirt_storage_domain_activate")
 
     client = get_client()
     conn = client.get_connection()
@@ -752,6 +827,24 @@ def ovirt_storage_domain_activate(
 
     sd = client.find_resource_by_id_or_name(sds_svc, storage_domain_name_or_id, "storage_domain")
     dc = client.find_resource_by_id_or_name(dcs_svc, data_center_name_or_id, "data_center")
+
+    if dry_run:
+        audit_log(
+            "ovirt_storage_domain_activate",
+            str(sd.name),
+            {"storage_domain_id": str(sd.id), "data_center_id": str(dc.id), "dry_run": True},
+            "SUCCESS",
+        )
+        return StorageDomainResult(
+            success=True,
+            storage_domain_id=str(sd.id),
+            storage_domain_name=str(sd.name),
+            data_center_name=str(dc.name),
+            action="activate",
+            status="active",
+            dry_run=True,
+            message=f"[DRY RUN] Storage Domain '{sd.name}' is eligible for activation in Data Center '{dc.name}'.",
+        )
 
     dc_sd_svc = (
         dcs_svc.data_center_service(dc.id).storage_domains_service().storage_domain_service(sd.id)
@@ -779,6 +872,8 @@ def ovirt_storage_domain_activate(
 def ovirt_storage_domain_maintenance(
     storage_domain_name_or_id: str,
     data_center_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> StorageDomainResult:
     """Move an attached Storage Domain to maintenance mode in a Data Center (deactivate).
 
@@ -787,11 +882,19 @@ def ovirt_storage_domain_maintenance(
     Args:
         storage_domain_name_or_id: Name or UUID of the storage domain.
         data_center_name_or_id: Name or UUID of the Data Center.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
+        dry_run: If True, validates deactivation eligibility without changing status.
 
     Returns:
         StorageDomainResult with maintenance status.
     """
-    require_mutation_allowed("ovirt_storage_domain_maintenance")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"deactivate storage domain '{storage_domain_name_or_id}' in data center '{data_center_name_or_id}'",
+            confirmed=confirm,
+        )
+    else:
+        require_mutation_allowed("ovirt_storage_domain_maintenance")
 
     client = get_client()
     conn = client.get_connection()
@@ -801,6 +904,24 @@ def ovirt_storage_domain_maintenance(
 
     sd = client.find_resource_by_id_or_name(sds_svc, storage_domain_name_or_id, "storage_domain")
     dc = client.find_resource_by_id_or_name(dcs_svc, data_center_name_or_id, "data_center")
+
+    if dry_run:
+        audit_log(
+            "ovirt_storage_domain_maintenance",
+            str(sd.name),
+            {"storage_domain_id": str(sd.id), "data_center_id": str(dc.id), "dry_run": True},
+            "SUCCESS",
+        )
+        return StorageDomainResult(
+            success=True,
+            storage_domain_id=str(sd.id),
+            storage_domain_name=str(sd.name),
+            data_center_name=str(dc.name),
+            action="maintenance",
+            status="maintenance",
+            dry_run=True,
+            message=f"[DRY RUN] Storage Domain '{sd.name}' is eligible for maintenance mode in Data Center '{dc.name}'.",
+        )
 
     dc_sd_svc = (
         dcs_svc.data_center_service(dc.id).storage_domains_service().storage_domain_service(sd.id)
@@ -828,6 +949,8 @@ def ovirt_storage_domain_maintenance(
 def ovirt_storage_domain_detach(
     storage_domain_name_or_id: str,
     data_center_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> StorageDomainResult:
     """Detach a Storage Domain from a Data Center (reversible counterpart of attach).
 
@@ -836,11 +959,19 @@ def ovirt_storage_domain_detach(
     Args:
         storage_domain_name_or_id: Name or UUID of the storage domain.
         data_center_name_or_id: Name or UUID of the Data Center.
+        confirm: Confirmation flag required in safe-mode.
+        dry_run: If True, validates preconditions without executing.
 
     Returns:
         StorageDomainResult with detachment status.
     """
-    require_mutation_allowed("ovirt_storage_domain_detach")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"detach storage domain '{storage_domain_name_or_id}' from data center '{data_center_name_or_id}'",
+            confirmed=confirm,
+        )
+    else:
+        require_mutation_allowed("ovirt_storage_domain_detach")
 
     client = get_client()
     conn = client.get_connection()
@@ -876,6 +1007,24 @@ def ovirt_storage_domain_detach(
             raise
         logger.debug("Error checking attached domain status: %s", e)
 
+    if dry_run:
+        audit_log(
+            "ovirt_storage_domain_detach",
+            str(sd.name),
+            {"storage_domain_id": str(sd.id), "data_center_id": str(dc.id), "dry_run": True},
+            "SUCCESS",
+        )
+        return StorageDomainResult(
+            success=True,
+            storage_domain_id=str(sd.id),
+            storage_domain_name=str(sd.name),
+            data_center_name=str(dc.name),
+            action="detach",
+            status="unattached",
+            dry_run=True,
+            message=f"[DRY RUN] Storage Domain '{sd.name}' detachment from Data Center '{dc.name}' validated successfully.",
+        )
+
     dc_sd_svc.remove()
 
     audit_log(
@@ -892,6 +1041,7 @@ def ovirt_storage_domain_detach(
         data_center_name=str(dc.name),
         action="detach",
         status="unattached",
+        dry_run=False,
         message=f"Storage Domain '{sd.name}' detached successfully from Data Center '{dc.name}'.",
     )
 
@@ -901,6 +1051,7 @@ def ovirt_storage_domain_delete(
     host_name_or_id: str | None = None,
     format: bool = False,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> StorageDomainResult:
     """Delete or unregister a Storage Domain from oVirt / OLVM.
 
@@ -913,11 +1064,15 @@ def ovirt_storage_domain_delete(
                          If omitted, the SPM or first active host is used automatically.
         format: Whether to format the underlying storage, wiping all disk images (DESTRUCTIVE).
         confirm: Confirmation flag required in safe-mode.
+        dry_run: If True, validates preconditions without executing.
 
     Returns:
         StorageDomainResult with deletion status.
     """
-    require_destructive_confirmation("ovirt_storage_domain_delete", confirm)
+    if not dry_run:
+        require_destructive_confirmation(f"delete storage domain '{name_or_id}'", confirm)
+    else:
+        require_mutation_allowed("ovirt_storage_domain_delete")
 
     client = get_client()
     conn = client.get_connection()
@@ -965,6 +1120,30 @@ def ovirt_storage_domain_delete(
         elif all_hosts:
             exec_host_name = str(all_hosts[0].name)
 
+    if dry_run:
+        audit_log(
+            "ovirt_storage_domain_delete",
+            str(sd.name),
+            {
+                "storage_domain_id": str(sd.id),
+                "format": format,
+                "host": exec_host_name,
+                "dry_run": True,
+            },
+            "SUCCESS",
+        )
+        return StorageDomainResult(
+            success=True,
+            storage_domain_id=str(sd.id),
+            storage_domain_name=str(sd.name),
+            action="delete",
+            dry_run=True,
+            message=(
+                f"[DRY RUN] Storage Domain '{sd.name}' deletion validated successfully "
+                f"(format={format}, target host '{exec_host_name}')."
+            ),
+        )
+
     sd_svc = sds_svc.storage_domain_service(sd.id)
 
     remove_kwargs: dict[str, Any] = {"format": format}
@@ -985,6 +1164,7 @@ def ovirt_storage_domain_delete(
         storage_domain_id=str(sd.id),
         storage_domain_name=str(sd.name),
         action="delete",
+        dry_run=False,
         message=(
             f"Storage Domain '{sd.name}' deleted successfully "
             f"(format={format}, executed via host '{exec_host_name}')."
@@ -995,17 +1175,24 @@ def ovirt_storage_domain_delete(
 def ovirt_storage_domain_update_ovf_store(
     name_or_id: str,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> StorageDomainResult:
     """Trigger immediate OVF store synchronization and generation on a storage domain.
 
     Args:
         name_or_id: Name or UUID of the storage domain.
         dry_run: If True, validates preconditions without executing.
+        confirm: Confirmation flag required in safe-mode.
 
     Returns:
         StorageDomainResult with operation outcome.
     """
-    require_mutation_allowed("ovirt_storage_domain_update_ovf_store")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"update OVF store for storage domain '{name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("ovirt_storage_domain_update_ovf_store")
 
     client = get_client()
     conn = client.get_connection()
@@ -1229,6 +1416,7 @@ def ovirt_storage_domain_update(
     warning_low_space_indicator: int | None = None,
     critical_space_action_blocker: int | None = None,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> StorageDomainDetail:
     """Update Storage Domain attributes (name, description, comment, or warning/critical space thresholds).
 
@@ -1240,11 +1428,15 @@ def ovirt_storage_domain_update(
         warning_low_space_indicator: Low space warning threshold in percent (0-100).
         critical_space_action_blocker: Critical space blocking threshold in GB.
         dry_run: If True, validates update parameters without applying changes.
+        confirm: Confirmation flag required in safe-mode.
 
     Returns:
         Updated StorageDomainDetail representation.
     """
-    require_mutation_allowed("update_storage_domain")
+    if not dry_run:
+        require_destructive_confirmation(f"update storage domain '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("update_storage_domain")
 
     client = get_client()
     conn = client.get_connection()
@@ -1343,6 +1535,7 @@ def register_unregistered_vm_tool(
     allow_partial_import: bool = False,
     reassign_bad_macs: bool = True,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmCreateResult:
     """Register an unregistered virtual machine from a Storage Domain into a cluster.
 
@@ -1354,11 +1547,18 @@ def register_unregistered_vm_tool(
         allow_partial_import: If True, allows registering VM even if some disks are missing.
         reassign_bad_macs: If True, reassigns conflicting MAC addresses automatically.
         dry_run: If True, validates registration parameters without importing.
+        confirm: Confirmation flag required in safe-mode.
 
     Returns:
         VmCreateResult with registration outcome.
     """
-    require_mutation_allowed("register_unregistered_vm")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"register unregistered VM '{vm_id}' from storage domain '{storage_domain}' into cluster '{cluster}'",
+            confirmed=confirm,
+        )
+    else:
+        require_mutation_allowed("register_unregistered_vm")
 
     client = get_client()
     conn = client.get_connection()

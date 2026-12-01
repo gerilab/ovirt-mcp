@@ -746,6 +746,7 @@ def activate_host_tool(
     name_or_id: str,
     wait: bool = False,
     timeout_seconds: int = 180,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> HostLifecycleResult:
     """Activate a hypervisor host from maintenance mode back to active 'up' status.
@@ -756,12 +757,16 @@ def activate_host_tool(
         name_or_id: Display name or UUID of the hypervisor host.
         wait: If True, blocks until the host reaches active 'up' status.
         timeout_seconds: Maximum wait duration.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         dry_run: If True, simulates host activation without changing operational state.
 
     Returns:
         HostLifecycleResult with outcome details.
     """
-    require_mutation_allowed("activate_host")
+    if not dry_run:
+        require_destructive_confirmation(f"activate host '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("activate_host")
 
     client = get_client()
     conn = client.get_connection()
@@ -1400,6 +1405,7 @@ def update_host_power_management_tool(
     enabled: bool | None = None,
     automatic_pm_enabled: bool | None = None,
     kdump_detection: bool | None = None,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> HostPowerManagementResult:
     """Enable, disable, or configure out-of-band power management for a hypervisor host.
@@ -1409,12 +1415,18 @@ def update_host_power_management_tool(
         enabled: Whether to enable or disable power management.
         automatic_pm_enabled: Whether the engine automatically fences the host on failure.
         kdump_detection: Whether kdump detection prevents fencing during kernel dump.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         dry_run: If True, simulates configuration changes without saving.
 
     Returns:
         HostPowerManagementResult with updated settings.
     """
-    require_mutation_allowed("update_host_power_management")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"update power management on host '{name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("update_host_power_management")
 
     client = get_client()
     conn = client.get_connection()
@@ -1568,6 +1580,7 @@ def create_host_fence_agent_tool(
     options: str | None = None,
     concurrent: bool = False,
     encrypt_options: bool = False,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> FenceAgentResult:
     """Add a new fence agent (IPMI, iLO, DRAC, etc.) to a hypervisor host.
@@ -1583,12 +1596,18 @@ def create_host_fence_agent_tool(
         options: Custom options (e.g. 'lanplus=1', 'slot=7').
         concurrent: Whether this agent executes concurrently with others.
         encrypt_options: Whether agent options should be encrypted.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         dry_run: If True, simulates addition without persisting.
 
     Returns:
         FenceAgentResult with outcome details.
     """
-    require_mutation_allowed("create_host_fence_agent")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"create fence agent on host '{name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("create_host_fence_agent")
 
     client = get_client()
     conn = client.get_connection()
@@ -1814,6 +1833,7 @@ def upgrade_host_tool(
     confirm: bool = False,
     async_: bool = True,
     timeout_minutes: int = 60,
+    dry_run: bool = False,
 ) -> HostUpgradeResult:
     """Upgrade operating system packages and VDSM on a hypervisor host.
 
@@ -1827,13 +1847,17 @@ def upgrade_host_tool(
         confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         async_: Whether to execute the upgrade asynchronously (default: True).
         timeout_minutes: Maximum duration in minutes for the upgrade playbook execution (default: 60).
+        dry_run: If True, validates host eligibility (maintenance state) without starting the upgrade playbook.
 
     Returns:
         HostUpgradeResult with upgrade execution details.
     """
-    require_destructive_confirmation(
-        f"upgrade host '{name_or_id}' (reboot={reboot})", confirmed=confirm
-    )
+    if not dry_run:
+        require_destructive_confirmation(
+            f"upgrade host '{name_or_id}' (reboot={reboot})", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("upgrade_host")
 
     client = get_client()
     conn = client.get_connection()
@@ -1859,6 +1883,24 @@ def upgrade_host_tool(
                 "current_status": status_str,
                 "required_status": "maintenance",
             },
+        )
+
+    if dry_run:
+        audit_log(
+            "ovirt_host_upgrade",
+            host_name,
+            {"host_id": host_id, "reboot": reboot, "async": async_, "dry_run": True},
+            "SUCCESS",
+        )
+        return HostUpgradeResult(
+            success=True,
+            action="upgrade",
+            host_id=host_id,
+            host_name=host_name,
+            status="simulated",
+            reboot_requested=reboot,
+            dry_run=True,
+            message=f"[DRY RUN] Host '{host_name}' is in maintenance mode and eligible for upgrade (reboot={reboot}).",
         )
 
     try:
@@ -2047,18 +2089,23 @@ def reinstall_host_tool(
 
 def refresh_host_tool(
     name_or_id: str,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> HostLifecycleResult:
     """Refresh host hardware, capabilities, and device inventory from VDSM.
 
     Args:
         name_or_id: Display name or UUID of the hypervisor host.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         dry_run: If True, validates host existence without executing refresh.
 
     Returns:
         HostLifecycleResult with operation outcome.
     """
-    require_mutation_allowed("ovirt_host_refresh")
+    if not dry_run:
+        require_destructive_confirmation(f"refresh host '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_host_refresh")
 
     client = get_client()
     conn = client.get_connection()
@@ -2905,6 +2952,7 @@ def create_host_tool(
     activate: bool = True,
     reboot: bool = True,
     deploy_hosted_engine: bool = False,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> HostCreateResult:
     """Add and provision a new hypervisor host in an oVirt / OLVM cluster.
@@ -2919,12 +2967,16 @@ def create_host_tool(
         activate: Whether to automatically activate the host after deployment completes (default: True).
         reboot: Whether to automatically reboot the host if needed during deployment (default: True).
         deploy_hosted_engine: Whether to configure the host for hosted engine execution (default: False).
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         dry_run: If True, validates input parameters, cluster existence, and duplicate naming without adding the host.
 
     Returns:
         HostCreateResult detailing the outcome of the host addition.
     """
-    require_mutation_allowed("create_host")
+    if not dry_run:
+        require_destructive_confirmation(f"create host '{name}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("create_host")
 
     if not name or not name.strip():
         raise OvirtValidationError("Host name cannot be empty.")
@@ -3062,6 +3114,7 @@ def update_host_tool(
     address: str | None = None,
     ssh_port: int | None = None,
     spm_priority: int | None = None,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> HostDetail:
     """Update hypervisor host configuration (name, comment, cluster relocation, address, SSH port, or SPM priority).
@@ -3074,12 +3127,16 @@ def update_host_tool(
         address: Optional new IP address or FQDN for the host.
         ssh_port: Optional custom SSH management port.
         spm_priority: Optional Storage Pool Manager (SPM) priority score (1-10, default 5).
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         dry_run: If True, validates changes without applying them.
 
     Returns:
         Updated HostDetail representation.
     """
-    require_mutation_allowed("update_host")
+    if not dry_run:
+        require_destructive_confirmation(f"update host '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("update_host")
 
     client = get_client()
     conn = client.get_connection()
@@ -3266,6 +3323,7 @@ def approve_host_tool(
     cluster: str | None = None,
     activate: bool = True,
     reboot: bool = True,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> HostLifecycleResult:
     """Approve a pre-installed Hypervisor host for usage in the virtualization environment.
@@ -3275,12 +3333,16 @@ def approve_host_tool(
         cluster: Target cluster name or UUID where the host will be placed.
         activate: If True, activates host after approval (defaults to True).
         reboot: If True, reboots host after approval (defaults to True).
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         dry_run: If True, simulates approval without executing it.
 
     Returns:
         HostLifecycleResult with approval status.
     """
-    require_mutation_allowed("approve_host")
+    if not dry_run:
+        require_destructive_confirmation(f"approve host '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("approve_host")
 
     client = get_client()
     conn = client.get_connection()

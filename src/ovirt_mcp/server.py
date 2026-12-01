@@ -562,7 +562,7 @@ def ovirt_vm_events(
     description=(
         "Start / power-on a virtual machine by name or UUID. "
         "Supports standard boot, paused boot (pause=True), and Run-Once execution with Cloud-Init, Sysprep, or Ignition. "
-        "Set wait=True to block until UP state. Set dry_run=True to simulate the operation without powering on the VM."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to simulate the operation without powering on the VM."
     ),
 )
 def ovirt_vm_start(
@@ -580,6 +580,7 @@ def ovirt_vm_start(
     wait: bool = False,
     timeout_seconds: int = 60,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmLifecycleResult:
     """Power on a virtual machine."""
     return start_vm_tool(
@@ -597,6 +598,7 @@ def ovirt_vm_start(
         wait=wait,
         timeout_seconds=timeout_seconds,
         dry_run=dry_run,
+        confirm=confirm,
     )
 
 
@@ -796,7 +798,8 @@ def ovirt_vm_auto_pin(
     description=(
         "Create a new virtual machine in oVirt / OLVM. "
         "Allows provisioning from Blank or custom template, configuring vCPUs, RAM, primary disk, vNIC profile, "
-        "and guest initialization (Cloud-Init for Linux or Sysprep for Windows)."
+        "and guest initialization (Cloud-Init for Linux or Sysprep for Windows). "
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without creating the VM."
     ),
 )
 def ovirt_vm_create(
@@ -839,6 +842,8 @@ def ovirt_vm_create(
     nic_gateway: str | None = None,
     wait: bool = False,
     timeout_seconds: int = 120,
+    dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmCreateResult:
     """Create a new virtual machine."""
     return create_vm_tool(
@@ -881,6 +886,8 @@ def ovirt_vm_create(
         nic_gateway=nic_gateway,
         wait=wait,
         timeout_seconds=timeout_seconds,
+        dry_run=dry_run,
+        confirm=confirm,
     )
 
 
@@ -1005,7 +1012,7 @@ def ovirt_vm_delete(
     description=(
         "Live-migrate a running virtual machine to another hypervisor host with zero downtime. "
         "target_host is optional; if omitted, the engine automatically selects the optimal cluster host. "
-        "Set dry_run=True to verify preconditions and simulate migration without moving the VM."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to verify preconditions and simulate migration without moving the VM."
     ),
 )
 def ovirt_vm_migrate(
@@ -1015,6 +1022,7 @@ def ovirt_vm_migrate(
     wait: bool = False,
     timeout_seconds: int = 120,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmMigrateResult:
     """Migrate a running VM to another physical host."""
     return migrate_vm_tool(
@@ -1024,6 +1032,7 @@ def ovirt_vm_migrate(
         wait=wait,
         timeout_seconds=timeout_seconds,
         dry_run=dry_run,
+        confirm=confirm,
     )
 
 
@@ -1031,24 +1040,35 @@ def ovirt_vm_migrate(
     name="ovirt_vm_pin",
     description=(
         "Pin a virtual machine to run exclusively on a specific hypervisor host. "
-        "Disables automatic migration and restricts execution to the designated host."
+        "Disables automatic migration and restricts execution to the designated host. "
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without modifying placement policy."
     ),
 )
-def ovirt_vm_pin(name_or_id: str, host: str) -> VmPinResult:
+def ovirt_vm_pin(
+    name_or_id: str,
+    host: str,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> VmPinResult:
     """Pin a VM to a designated hypervisor host."""
-    return pin_vm_tool(name_or_id=name_or_id, host=host)
+    return pin_vm_tool(name_or_id=name_or_id, host=host, confirm=confirm, dry_run=dry_run)
 
 
 @mcp.tool(
     name="ovirt_vm_unpin",
     description=(
         "Unpin a previously pinned virtual machine, restoring normal dynamic live migration "
-        "and load-balancing across all hosts in the cluster."
+        "and load-balancing across all hosts in the cluster. "
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without modifying placement policy."
     ),
 )
-def ovirt_vm_unpin(name_or_id: str) -> VmPinResult:
+def ovirt_vm_unpin(
+    name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> VmPinResult:
     """Unpin a VM, restoring cluster-wide migratability."""
-    return unpin_vm_tool(name_or_id=name_or_id)
+    return unpin_vm_tool(name_or_id=name_or_id, confirm=confirm, dry_run=dry_run)
 
 
 @mcp.tool(
@@ -1070,7 +1090,7 @@ def ovirt_vm_snapshot_list(name_or_id: str) -> list[VmSnapshotInfo]:
         "Supports live snapshots for running VMs as well as offline snapshots. "
         "Optionally persist memory state (persist_memory=True, pauses execution while dumping RAM). "
         "Set wait=True to block synchronously until the snapshot is unlocked and ready. "
-        "Set dry_run=True to simulate snapshot creation without modifying disk state."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to simulate snapshot creation without modifying disk state."
     ),
 )
 def ovirt_vm_snapshot_create(
@@ -1080,6 +1100,7 @@ def ovirt_vm_snapshot_create(
     wait: bool = False,
     timeout_seconds: int = 180,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmSnapshotResult:
     """Create a point-in-time snapshot of a VM."""
     return create_vm_snapshot_tool(
@@ -1089,6 +1110,7 @@ def ovirt_vm_snapshot_create(
         wait=wait,
         timeout_seconds=timeout_seconds,
         dry_run=dry_run,
+        confirm=confirm,
     )
 
 
@@ -1130,7 +1152,7 @@ def ovirt_vm_snapshot_restore(
         "Switches the VM to run on top of the snapshot's state. "
         "Can be safely reverted using ovirt_vm_snapshot_undo, or made permanent using ovirt_vm_snapshot_commit. "
         "If restore_memory=True, restores the VM's saved RAM memory state online. "
-        "Destructive action in Safe Mode: requires confirm=True."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without executing."
     ),
 )
 def ovirt_vm_snapshot_preview(
@@ -1140,6 +1162,7 @@ def ovirt_vm_snapshot_preview(
     confirm: bool = False,
     wait: bool = False,
     timeout_seconds: int = 180,
+    dry_run: bool = False,
 ) -> VmSnapshotResult:
     """Preview a snapshot on a virtual machine."""
     return preview_vm_snapshot_tool(
@@ -1149,6 +1172,7 @@ def ovirt_vm_snapshot_preview(
         confirm=confirm,
         wait=wait,
         timeout_seconds=timeout_seconds,
+        dry_run=dry_run,
     )
 
 
@@ -1156,7 +1180,7 @@ def ovirt_vm_snapshot_preview(
     name="ovirt_vm_snapshot_commit",
     description=(
         "Permanently commit the active snapshot preview, making it the permanent operational state of the VM. "
-        "Destructive action in Safe Mode: requires confirm=True."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without executing."
     ),
 )
 def ovirt_vm_snapshot_commit(
@@ -1164,6 +1188,7 @@ def ovirt_vm_snapshot_commit(
     confirm: bool = False,
     wait: bool = False,
     timeout_seconds: int = 180,
+    dry_run: bool = False,
 ) -> VmSnapshotResult:
     """Commit the active snapshot preview."""
     return commit_vm_snapshot_tool(
@@ -1171,6 +1196,7 @@ def ovirt_vm_snapshot_commit(
         confirm=confirm,
         wait=wait,
         timeout_seconds=timeout_seconds,
+        dry_run=dry_run,
     )
 
 
@@ -1179,7 +1205,7 @@ def ovirt_vm_snapshot_commit(
     description=(
         "Undo the active snapshot preview and restore the VM to its exact state before preview was initiated. "
         "Reversible counterpart to ovirt_vm_snapshot_preview! "
-        "Destructive action in Safe Mode: requires confirm=True."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without executing."
     ),
 )
 def ovirt_vm_snapshot_undo(
@@ -1187,6 +1213,7 @@ def ovirt_vm_snapshot_undo(
     confirm: bool = False,
     wait: bool = False,
     timeout_seconds: int = 180,
+    dry_run: bool = False,
 ) -> VmSnapshotResult:
     """Undo the active snapshot preview."""
     return undo_vm_snapshot_tool(
@@ -1194,6 +1221,7 @@ def ovirt_vm_snapshot_undo(
         confirm=confirm,
         wait=wait,
         timeout_seconds=timeout_seconds,
+        dry_run=dry_run,
     )
 
 
@@ -1242,7 +1270,8 @@ def ovirt_vm_cdrom_list(name_or_id: str) -> list[VmCdromInfo]:
     description=(
         "Attach / mount an ISO image into a virtual machine's CD-ROM drive. "
         "If the VM is running and current is not specified, media is automatically "
-        "hot-plugged into the active guest and saved to persistent configuration."
+        "hot-plugged into the active guest and saved to persistent configuration. "
+        "Supports dry_run and safe-mode confirmation."
     ),
 )
 def ovirt_vm_iso_attach(
@@ -1250,6 +1279,8 @@ def ovirt_vm_iso_attach(
     iso_file: str,
     cdrom_id: str | None = None,
     current: bool | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmCdromResult:
     """Attach an ISO file to a VM's CD-ROM drive."""
     return attach_vm_iso_tool(
@@ -1257,6 +1288,8 @@ def ovirt_vm_iso_attach(
         iso_file=iso_file,
         cdrom_id=cdrom_id,
         current=current,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -1264,19 +1297,24 @@ def ovirt_vm_iso_attach(
     name="ovirt_vm_iso_eject",
     description=(
         "Eject / unmount any mounted ISO media from a virtual machine's CD-ROM drive. "
-        "Reversible counterpart to ovirt_vm_iso_attach. Supports live hot-eject on running VMs."
+        "Reversible counterpart to ovirt_vm_iso_attach. Supports live hot-eject on running VMs, "
+        "dry_run, and safe-mode confirmation."
     ),
 )
 def ovirt_vm_iso_eject(
     name_or_id: str,
     cdrom_id: str | None = None,
     current: bool | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmCdromResult:
     """Eject ISO media from a VM's CD-ROM drive."""
     return eject_vm_iso_tool(
         name_or_id=name_or_id,
         cdrom_id=cdrom_id,
         current=current,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -1329,6 +1367,8 @@ def ovirt_disk_attach(
     bootable: bool = False,
     active: bool = True,
     read_only: bool = False,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmDiskAttachmentResult:
     """Attach an existing disk to a virtual machine."""
     return attach_disk_tool(
@@ -1338,6 +1378,8 @@ def ovirt_disk_attach(
         bootable=bootable,
         active=active,
         read_only=read_only,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -1355,6 +1397,7 @@ def ovirt_disk_detach(
     confirm: bool = False,
     wait: bool = False,
     timeout_seconds: int = 60,
+    dry_run: bool = False,
 ) -> VmDiskAttachmentResult:
     """Detach a virtual disk from a virtual machine."""
     return detach_disk_tool(
@@ -1363,6 +1406,7 @@ def ovirt_disk_detach(
         confirm=confirm,
         wait=wait,
         timeout_seconds=timeout_seconds,
+        dry_run=dry_run,
     )
 
 
@@ -1385,6 +1429,8 @@ def ovirt_disk_create(
     active: bool = True,
     wait: bool = False,
     timeout_seconds: int = 120,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> DiskCreateResult | VmDiskAttachmentResult:
     """Create a virtual disk (floating or attached to a virtual machine)."""
     return create_disk_tool(
@@ -1398,6 +1444,8 @@ def ovirt_disk_create(
         active=active,
         wait=wait,
         timeout_seconds=timeout_seconds,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -1439,6 +1487,7 @@ def ovirt_disk_move(
     storage_domain_name_or_id: str,
     wait: bool = True,
     timeout: int = 300,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> DiskOperationResult:
     """Move a virtual disk to a different Storage Domain."""
@@ -1447,6 +1496,7 @@ def ovirt_disk_move(
         storage_domain_name_or_id=storage_domain_name_or_id,
         wait=wait,
         timeout=timeout,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -1465,6 +1515,8 @@ def ovirt_disk_copy(
     new_alias: str | None = None,
     wait: bool = True,
     timeout: int = 300,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> DiskOperationResult:
     """Clone a virtual disk to a target Storage Domain."""
     return copy_disk_tool(
@@ -1473,6 +1525,8 @@ def ovirt_disk_copy(
         new_alias=new_alias,
         wait=wait,
         timeout=timeout,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -1489,6 +1543,7 @@ def ovirt_disk_sparsify(
     disk_name_or_id: str,
     wait: bool = True,
     timeout: int = 300,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> DiskOperationResult:
     """Reclaim zeroed space from a thin-provisioned virtual disk."""
@@ -1496,6 +1551,7 @@ def ovirt_disk_sparsify(
         disk_name_or_id=disk_name_or_id,
         wait=wait,
         timeout=timeout,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -1541,7 +1597,8 @@ def ovirt_vm_nic_list(name_or_id: str) -> list[VmNicDetail]:
     name="ovirt_vm_nic_add",
     description=(
         "Add a new virtual network interface card (vNIC) to a virtual machine. "
-        "Requires specifying an interface name (e.g. 'nic1') and a valid vNIC profile (e.g. 'ovirtmgmt')."
+        "Requires specifying an interface name (e.g. 'nic1') and a valid vNIC profile (e.g. 'ovirtmgmt'). "
+        "Supports dry_run and safe-mode confirmation."
     ),
 )
 def ovirt_vm_nic_add(
@@ -1551,6 +1608,8 @@ def ovirt_vm_nic_add(
     interface: str = "virtio",
     plugged: bool = True,
     linked: bool = True,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmNicResult:
     """Add a new vNIC to a virtual machine."""
     return add_vm_nic_tool(
@@ -1560,6 +1619,8 @@ def ovirt_vm_nic_add(
         interface=interface,
         plugged=plugged,
         linked=linked,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -1568,19 +1629,22 @@ def ovirt_vm_nic_add(
     description=(
         "Remove a virtual network interface card (vNIC) from a virtual machine. "
         "Reversible counterpart to ovirt_vm_nic_add. "
-        "Destructive action in Safe Mode: requires confirm=True when MCP_SAFE_MODE=true."
+        "Destructive action in Safe Mode: requires confirm=True when MCP_SAFE_MODE=true. "
+        "Supports dry_run simulation."
     ),
 )
 def ovirt_vm_nic_remove(
     name_or_id: str,
     nic_name_or_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmNicResult:
     """Remove a vNIC from a virtual machine."""
     return remove_vm_nic_tool(
         name_or_id=name_or_id,
         nic_name_or_id=nic_name_or_id,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -1604,7 +1668,7 @@ def ovirt_network_profile_list(
         "Update virtual machine configuration (display name, comment, description, RAM memory in MB, "
         "memory guaranteed minimum, memory max ceiling, CPU topology cores/sockets/threads, custom CPU model, "
         "HA failover state, delete protection, or cluster relocation while offline). "
-        "Modifying CPU or RAM is Safe-Mode guarded and requires confirm=True when MCP_SAFE_MODE=true."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without modifying the VM."
     ),
 )
 def ovirt_vm_update(
@@ -1623,6 +1687,7 @@ def ovirt_vm_update(
     delete_protected: bool | None = None,
     cluster: str | None = None,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmUpdateResult:
     """Update virtual machine resources or configuration."""
     return update_vm_tool(
@@ -1641,6 +1706,7 @@ def ovirt_vm_update(
         delete_protected=delete_protected,
         cluster=cluster,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -1785,6 +1851,7 @@ def ovirt_host_activate(
     name_or_id: str,
     wait: bool = False,
     timeout_seconds: int = 180,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> HostLifecycleResult:
     """Activate a hypervisor host back to active 'up' status."""
@@ -1792,6 +1859,7 @@ def ovirt_host_activate(
         name_or_id=name_or_id,
         wait=wait,
         timeout_seconds=timeout_seconds,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -1910,6 +1978,7 @@ def ovirt_host_power_management_update(
     enabled: bool | None = None,
     automatic_pm_enabled: bool | None = None,
     kdump_detection: bool | None = None,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> HostPowerManagementResult:
     """Update host power management configuration."""
@@ -1918,6 +1987,7 @@ def ovirt_host_power_management_update(
         enabled=enabled,
         automatic_pm_enabled=automatic_pm_enabled,
         kdump_detection=kdump_detection,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -1949,6 +2019,7 @@ def ovirt_host_fence_agent_create(
     options: str | None = None,
     concurrent: bool = False,
     encrypt_options: bool = False,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> FenceAgentResult:
     """Add a new fence agent to a host."""
@@ -1963,6 +2034,7 @@ def ovirt_host_fence_agent_create(
         options=options,
         concurrent=concurrent,
         encrypt_options=encrypt_options,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -2018,6 +2090,7 @@ def ovirt_host_upgrade(
     confirm: bool = False,
     async_: bool = True,
     timeout_minutes: int = 60,
+    dry_run: bool = False,
 ) -> HostUpgradeResult:
     """Upgrade operating system packages and VDSM on a hypervisor host."""
     return upgrade_host_tool(
@@ -2026,6 +2099,7 @@ def ovirt_host_upgrade(
         confirm=confirm,
         async_=async_,
         timeout_minutes=timeout_minutes,
+        dry_run=dry_run,
     )
 
 
@@ -2070,10 +2144,11 @@ def ovirt_host_reinstall(
 )
 def ovirt_host_refresh(
     name_or_id: str,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> HostLifecycleResult:
     """Refresh host hardware, capabilities, and device inventory."""
-    return refresh_host_tool(name_or_id=name_or_id, dry_run=dry_run)
+    return refresh_host_tool(name_or_id=name_or_id, confirm=confirm, dry_run=dry_run)
 
 
 @mcp.tool(
@@ -2186,6 +2261,7 @@ def ovirt_host_create(
     activate: bool = True,
     reboot: bool = True,
     deploy_hosted_engine: bool = False,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> HostCreateResult:
     """Add and provision a new hypervisor host in an oVirt / OLVM cluster."""
@@ -2199,6 +2275,7 @@ def ovirt_host_create(
         activate=activate,
         reboot=reboot,
         deploy_hosted_engine=deploy_hosted_engine,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -2300,11 +2377,19 @@ def ovirt_affinity_label_list() -> list[AffinityLabelInfo]:
 
 @mcp.tool(
     name="ovirt_affinity_label_create",
-    description="Create a new global Affinity Label in oVirt/OLVM.",
+    description="Create a new global Affinity Label in oVirt/OLVM. Supports dry_run and safe-mode confirmation.",
 )
-def ovirt_affinity_label_create(name: str) -> AffinityLabelResult:
+def ovirt_affinity_label_create(
+    name: str,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> AffinityLabelResult:
     """Create a new global Affinity Label."""
-    return create_affinity_label_tool(name=name)
+    return create_affinity_label_tool(
+        name=name,
+        confirm=confirm,
+        dry_run=dry_run,
+    )
 
 
 @mcp.tool(
@@ -2312,19 +2397,21 @@ def ovirt_affinity_label_create(name: str) -> AffinityLabelResult:
     description=(
         "Delete an Affinity Label. Protected by safe-mode confirm flag. "
         "Optionally set detach_first=True to automatically unassign the label from all "
-        "hosts and VMs before deleting."
+        "hosts and VMs before deleting. Supports dry_run simulation."
     ),
 )
 def ovirt_affinity_label_delete(
     name_or_id: str,
     confirm: bool = False,
     detach_first: bool = False,
+    dry_run: bool = False,
 ) -> AffinityLabelResult:
     """Delete an Affinity Label."""
     return delete_affinity_label_tool(
         name_or_id=name_or_id,
         confirm=confirm,
         detach_first=detach_first,
+        dry_run=dry_run,
     )
 
 
@@ -2339,16 +2426,20 @@ def ovirt_host_label_list(host_name_or_id: str) -> list[str]:
 
 @mcp.tool(
     name="ovirt_host_label_assign",
-    description="Assign an Affinity Label to a hypervisor host.",
+    description="Assign an Affinity Label to a hypervisor host. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_host_label_assign(
     host_name_or_id: str,
     label_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> EntityLabelResult:
     """Assign an Affinity Label to a host."""
     return assign_host_label_tool(
         host_name_or_id=host_name_or_id,
         label_name_or_id=label_name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -2356,17 +2447,22 @@ def ovirt_host_label_assign(
     name="ovirt_host_label_unassign",
     description=(
         "Unassign an Affinity Label from a hypervisor host "
-        "(symmetric reversible counterpart of ovirt_host_label_assign)."
+        "(symmetric reversible counterpart of ovirt_host_label_assign). "
+        "Supports dry_run and safe-mode confirmation."
     ),
 )
 def ovirt_host_label_unassign(
     host_name_or_id: str,
     label_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> EntityLabelResult:
     """Unassign an Affinity Label from a host."""
     return unassign_host_label_tool(
         host_name_or_id=host_name_or_id,
         label_name_or_id=label_name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -2381,16 +2477,20 @@ def ovirt_vm_label_list(vm_name_or_id: str) -> list[str]:
 
 @mcp.tool(
     name="ovirt_vm_label_assign",
-    description="Assign an Affinity Label to a virtual machine.",
+    description="Assign an Affinity Label to a virtual machine. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_vm_label_assign(
     vm_name_or_id: str,
     label_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> EntityLabelResult:
     """Assign an Affinity Label to a VM."""
     return assign_vm_label_tool(
         vm_name_or_id=vm_name_or_id,
         label_name_or_id=label_name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -2398,17 +2498,22 @@ def ovirt_vm_label_assign(
     name="ovirt_vm_label_unassign",
     description=(
         "Unassign an Affinity Label from a virtual machine "
-        "(symmetric reversible counterpart of ovirt_vm_label_assign)."
+        "(symmetric reversible counterpart of ovirt_vm_label_assign). "
+        "Supports dry_run and safe-mode confirmation."
     ),
 )
 def ovirt_vm_label_unassign(
     vm_name_or_id: str,
     label_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> EntityLabelResult:
     """Unassign an Affinity Label from a VM."""
     return unassign_vm_label_tool(
         vm_name_or_id=vm_name_or_id,
         label_name_or_id=label_name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -2448,7 +2553,7 @@ def ovirt_cluster_affinity_group_get(
     description=(
         "Create a new Affinity Group in a cluster. Supports VM-to-VM and VM-to-Host "
         "affinity rules (positive or anti-affinity, mandatory enforcing or soft preference) "
-        "and direct membership of VMs, Hosts, or Labels."
+        "and direct membership of VMs, Hosts, or Labels. Supports dry_run and safe-mode confirmation."
     ),
 )
 def ovirt_cluster_affinity_group_create(
@@ -2466,6 +2571,8 @@ def ovirt_cluster_affinity_group_create(
     hosts: list[str] | None = None,
     vm_labels: list[str] | None = None,
     host_labels: list[str] | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> AffinityGroupResult:
     """Create a new Affinity Group in a cluster."""
     return create_cluster_affinity_group_tool(
@@ -2483,12 +2590,17 @@ def ovirt_cluster_affinity_group_create(
         hosts=hosts,
         vm_labels=vm_labels,
         host_labels=host_labels,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
 @mcp.tool(
     name="ovirt_cluster_affinity_group_update",
-    description=("Update settings, rules, or members of an existing Affinity Group in a cluster."),
+    description=(
+        "Update settings, rules, or members of an existing Affinity Group in a cluster. "
+        "Supports dry_run and safe-mode confirmation."
+    ),
 )
 def ovirt_cluster_affinity_group_update(
     cluster_name_or_id: str,
@@ -2506,6 +2618,8 @@ def ovirt_cluster_affinity_group_update(
     hosts: list[str] | None = None,
     vm_labels: list[str] | None = None,
     host_labels: list[str] | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> AffinityGroupResult:
     """Update an Affinity Group in a cluster."""
     return update_cluster_affinity_group_tool(
@@ -2524,23 +2638,30 @@ def ovirt_cluster_affinity_group_update(
         hosts=hosts,
         vm_labels=vm_labels,
         host_labels=host_labels,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
 @mcp.tool(
     name="ovirt_cluster_affinity_group_delete",
-    description=("Delete an Affinity Group from a cluster. Protected by safe-mode confirm flag."),
+    description=(
+        "Delete an Affinity Group from a cluster. Protected by safe-mode confirm flag. "
+        "Supports dry_run simulation."
+    ),
 )
 def ovirt_cluster_affinity_group_delete(
     cluster_name_or_id: str,
     group_name_or_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> AffinityGroupResult:
     """Delete an Affinity Group from a cluster."""
     return delete_cluster_affinity_group_tool(
         cluster_name_or_id=cluster_name_or_id,
         group_name_or_id=group_name_or_id,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -2597,6 +2718,8 @@ def ovirt_host_iscsi_login(
     port: int = 3260,
     username: str | None = None,
     password: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> HostIscsiLoginResult:
     """Log in to an iSCSI target from a host."""
     return login_host_iscsi_tool(
@@ -2606,6 +2729,8 @@ def ovirt_host_iscsi_login(
         port=port,
         username=username,
         password=password,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -2619,11 +2744,15 @@ def ovirt_host_iscsi_login(
 def ovirt_host_network_sync(
     host_name_or_id: str,
     network_attachment_id: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> HostNetworkSetupResult:
     """Synchronize out-of-sync network attachments on a host."""
     return sync_host_network_tool(
         host_name_or_id=host_name_or_id,
         network_attachment_id=network_attachment_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -2659,7 +2788,8 @@ def ovirt_storage_domain_get(name_or_id: str) -> StorageDomainDetail:
 @mcp.tool(
     name="ovirt_storage_domain_create_nfs",
     description=(
-        "Create a new NFS Storage Domain in oVirt / OLVM initialized via a designated hypervisor host."
+        "Create a new NFS Storage Domain in oVirt / OLVM initialized via a designated hypervisor host. "
+        "Supports dry_run and safe-mode confirmation."
     ),
 )
 def ovirt_storage_domain_create_nfs(
@@ -2670,6 +2800,8 @@ def ovirt_storage_domain_create_nfs(
     domain_type: str = "data",
     nfs_version: str = "auto",
     description: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> StorageDomainResult:
     """Create a new NFS Storage Domain."""
     return create_nfs_storage_domain_tool(
@@ -2680,51 +2812,68 @@ def ovirt_storage_domain_create_nfs(
         domain_type=domain_type,
         nfs_version=nfs_version,
         description=description,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
 @mcp.tool(
     name="ovirt_storage_domain_attach",
-    description="Attach a Storage Domain to a Data Center.",
+    description="Attach a Storage Domain to a Data Center. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_storage_domain_attach(
     storage_domain_name_or_id: str,
     data_center_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> StorageDomainResult:
     """Attach a storage domain to a Data Center."""
     return attach_storage_domain_tool(
         storage_domain_name_or_id=storage_domain_name_or_id,
         data_center_name_or_id=data_center_name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
 @mcp.tool(
     name="ovirt_storage_domain_activate",
-    description="Activate an attached Storage Domain in a Data Center.",
+    description="Activate an attached Storage Domain in a Data Center. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_storage_domain_activate(
     storage_domain_name_or_id: str,
     data_center_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> StorageDomainResult:
     """Activate a storage domain in a Data Center."""
     return activate_storage_domain_tool(
         storage_domain_name_or_id=storage_domain_name_or_id,
         data_center_name_or_id=data_center_name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
 @mcp.tool(
     name="ovirt_storage_domain_maintenance",
-    description="Move an attached Storage Domain to maintenance mode in a Data Center (deactivate).",
+    description=(
+        "Move an attached Storage Domain to maintenance mode in a Data Center (deactivate). "
+        "Supports dry_run and safe-mode confirmation."
+    ),
 )
 def ovirt_storage_domain_maintenance(
     storage_domain_name_or_id: str,
     data_center_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> StorageDomainResult:
     """Move a storage domain to maintenance mode."""
     return maintenance_storage_domain_tool(
         storage_domain_name_or_id=storage_domain_name_or_id,
         data_center_name_or_id=data_center_name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -2732,17 +2881,22 @@ def ovirt_storage_domain_maintenance(
     name="ovirt_storage_domain_detach",
     description=(
         "Detach a Storage Domain from a Data Center "
-        "(symmetric reversible counterpart of ovirt_storage_domain_attach)."
+        "(symmetric reversible counterpart of ovirt_storage_domain_attach). "
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without executing."
     ),
 )
 def ovirt_storage_domain_detach(
     storage_domain_name_or_id: str,
     data_center_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> StorageDomainResult:
     """Detach a storage domain from a Data Center."""
     return detach_storage_domain_tool(
         storage_domain_name_or_id=storage_domain_name_or_id,
         data_center_name_or_id=data_center_name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -2750,7 +2904,8 @@ def ovirt_storage_domain_detach(
     name="ovirt_storage_domain_delete",
     description=(
         "Delete or unregister a Storage Domain from oVirt / OLVM. "
-        "Protected by safe-mode confirm flag and pre-flight detachment guards."
+        "Protected by safe-mode confirm flag and pre-flight detachment guards. "
+        "Set dry_run=True to preview without executing."
     ),
 )
 def ovirt_storage_domain_delete(
@@ -2758,6 +2913,7 @@ def ovirt_storage_domain_delete(
     host_name_or_id: str | None = None,
     format: bool = False,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> StorageDomainResult:
     """Delete a storage domain."""
     return delete_storage_domain_tool(
@@ -2765,6 +2921,7 @@ def ovirt_storage_domain_delete(
         host_name_or_id=host_name_or_id,
         format=format,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -2772,15 +2929,17 @@ def ovirt_storage_domain_delete(
     name="ovirt_storage_domain_update_ovf_store",
     description=(
         "Trigger immediate OVF store synchronization and generation on a storage domain. "
-        "Ensures VM and template metadata backups are up to date on disk. Set dry_run=True to preview."
+        "Ensures VM and template metadata backups are up to date on disk. "
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without executing."
     ),
 )
 def ovirt_storage_domain_update_ovf_store(
     name_or_id: str,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> StorageDomainResult:
     """Trigger immediate OVF store synchronization on a storage domain."""
-    return update_ovf_store_tool(name_or_id=name_or_id, dry_run=dry_run)
+    return update_ovf_store_tool(name_or_id=name_or_id, dry_run=dry_run, confirm=confirm)
 
 
 @mcp.tool(
@@ -2871,6 +3030,7 @@ def ovirt_template_create_from_vm(
     description: str | None = None,
     wait: bool = True,
     timeout: int = 300,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> TemplateResult:
     """Create a new template from an existing VM."""
@@ -2880,6 +3040,7 @@ def ovirt_template_create_from_vm(
         description=description,
         wait=wait,
         timeout=timeout,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -2943,7 +3104,7 @@ def ovirt_template_export(
     name="ovirt_vm_export",
     description=(
         "Export a virtual machine to an Export Storage Domain or as an Open Virtualization Archive (OVA) on a host. "
-        "Destructive action: requires confirm=True in Safe Mode."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without executing."
     ),
 )
 def ovirt_vm_export(
@@ -2954,6 +3115,7 @@ def ovirt_vm_export(
     filename: str | None = None,
     discard_snapshots: bool = False,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmExportResult:
     """Export a virtual machine to an Export Storage Domain or as an OVA."""
     return export_vm_tool(
@@ -2964,6 +3126,7 @@ def ovirt_vm_export(
         filename=filename,
         discard_snapshots=discard_snapshots,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -2971,7 +3134,7 @@ def ovirt_vm_export(
     name="ovirt_vm_import",
     description=(
         "Import an existing virtual machine from an Export Storage Domain into a designated cluster. "
-        "Destructive action: requires confirm=True in Safe Mode."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without executing."
     ),
 )
 def ovirt_vm_import(
@@ -2980,6 +3143,7 @@ def ovirt_vm_import(
     cluster: str,
     target_storage_domain: str | None = None,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmImportResult:
     """Import a virtual machine from an Export Storage Domain."""
     return import_vm_tool(
@@ -2988,6 +3152,7 @@ def ovirt_vm_import(
         cluster=cluster,
         target_storage_domain=target_storage_domain,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -2995,19 +3160,21 @@ def ovirt_vm_import(
     name="ovirt_disk_export",
     description=(
         "Export a virtual disk to an Export Storage Domain. "
-        "Destructive action: requires confirm=True in Safe Mode."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without executing."
     ),
 )
 def ovirt_disk_export(
     disk_name_or_id: str,
     storage_domain: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> DiskOperationResult:
     """Export a virtual disk to an Export Storage Domain."""
     return export_disk_tool(
         disk_name_or_id=disk_name_or_id,
         storage_domain=storage_domain,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3084,6 +3251,8 @@ def ovirt_cluster_update(
     skip_fencing_if_connectivity_broken: bool | None = None,
     skip_fencing_if_sd_active: bool | None = None,
     firewall_type: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> ClusterDetail:
     """Update settings and policies of an existing virtualization cluster."""
     return update_cluster_tool(
@@ -3115,6 +3284,8 @@ def ovirt_cluster_update(
         skip_fencing_if_connectivity_broken=skip_fencing_if_connectivity_broken,
         skip_fencing_if_sd_active=skip_fencing_if_sd_active,
         firewall_type=firewall_type,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3252,19 +3423,24 @@ def ovirt_quota_get(
 @mcp.tool(
     name="ovirt_quota_create",
     description=(
-        "Create a new resource quota in a Data Center to enforce cluster compute and storage limits."
+        "Create a new resource quota in a Data Center to enforce cluster compute and storage limits. "
+        "Supports dry_run and safe-mode confirmation."
     ),
 )
 def ovirt_quota_create(
     name: str,
     data_center: str,
     description: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> QuotaResult:
     """Create a new quota in a Data Center."""
     return create_quota_tool(
         name=name,
         data_center=data_center,
         description=description,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3272,19 +3448,21 @@ def ovirt_quota_create(
     name="ovirt_quota_delete",
     description=(
         "Delete a resource quota from a Data Center. Protected by safe-mode confirmation. "
-        "The system Default quota is protected from removal."
+        "The system Default quota is protected from removal. Supports dry_run simulation."
     ),
 )
 def ovirt_quota_delete(
     name_or_id: str,
     data_center: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> QuotaResult:
     """Delete a quota from a Data Center."""
     return delete_quota_tool(
         name_or_id=name_or_id,
         data_center=data_center,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3315,7 +3493,8 @@ def ovirt_network_get(name_or_id: str) -> LogicalNetworkDetail:
 @mcp.tool(
     name="ovirt_network_create",
     description=(
-        "Create a new logical network in a Data Center with optional VLAN tagging and custom MTU."
+        "Create a new logical network in a Data Center with optional VLAN tagging and custom MTU. "
+        "Supports dry_run and safe-mode confirmation."
     ),
 )
 def ovirt_network_create(
@@ -3324,6 +3503,8 @@ def ovirt_network_create(
     vlan_id: int | None = None,
     mtu: int | None = None,
     description: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> LogicalNetworkResult:
     """Create a new logical network."""
     return create_logical_network_tool(
@@ -3332,6 +3513,8 @@ def ovirt_network_create(
         vlan_id=vlan_id,
         mtu=mtu,
         description=description,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3339,19 +3522,21 @@ def ovirt_network_create(
     name="ovirt_network_delete",
     description=(
         "Delete a logical network from a Data Center. Protected by safe-mode confirmation. "
-        "The management network 'ovirtmgmt' is protected from deletion."
+        "The management network 'ovirtmgmt' is protected from deletion. Supports dry_run simulation."
     ),
 )
 def ovirt_network_delete(
     name_or_id: str,
     data_center: str | None = None,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> LogicalNetworkResult:
     """Delete a logical network."""
     return delete_logical_network_tool(
         name_or_id=name_or_id,
         data_center=data_center,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3371,93 +3556,121 @@ def ovirt_tag_list(search: str | None = None) -> list[TagSummary]:
 
 @mcp.tool(
     name="ovirt_tag_create",
-    description="Create a new inventory tag in oVirt / OLVM with optional parent hierarchical nesting.",
+    description=(
+        "Create a new inventory tag in oVirt / OLVM with optional parent hierarchical nesting. "
+        "Supports dry_run and safe-mode confirmation."
+    ),
 )
 def ovirt_tag_create(
     name: str,
     description: str | None = None,
     parent: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagResult:
     """Create a new inventory tag."""
     return create_tag_tool(
         name=name,
         description=description,
         parent=parent,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
 @mcp.tool(
     name="ovirt_tag_delete",
-    description="Delete an inventory tag from oVirt / OLVM. Protected by safe-mode confirmation. System root tag is protected.",
+    description=(
+        "Delete an inventory tag from oVirt / OLVM. Protected by safe-mode confirmation. "
+        "System root tag is protected. Supports dry_run simulation."
+    ),
 )
 def ovirt_tag_delete(
     name_or_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagResult:
     """Delete an inventory tag."""
     return delete_tag_tool(
         name_or_id=name_or_id,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
 @mcp.tool(
     name="ovirt_vm_tag_assign",
-    description="Assign an inventory tag to a virtual machine.",
+    description="Assign an inventory tag to a virtual machine. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_vm_tag_assign(
     vm_name_or_id: str,
     tag_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagAssignmentResult:
     """Assign an inventory tag to a VM."""
     return assign_vm_tag_tool(
         vm_name_or_id=vm_name_or_id,
         tag_name_or_id=tag_name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
 @mcp.tool(
     name="ovirt_vm_tag_unassign",
-    description="Unassign an inventory tag from a virtual machine.",
+    description="Unassign an inventory tag from a virtual machine. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_vm_tag_unassign(
     vm_name_or_id: str,
     tag_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagAssignmentResult:
     """Unassign an inventory tag from a VM."""
     return unassign_vm_tag_tool(
         vm_name_or_id=vm_name_or_id,
         tag_name_or_id=tag_name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
 @mcp.tool(
     name="ovirt_host_tag_assign",
-    description="Assign an inventory tag to a hypervisor host.",
+    description="Assign an inventory tag to a hypervisor host. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_host_tag_assign(
     host_name_or_id: str,
     tag_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagAssignmentResult:
     """Assign an inventory tag to a host."""
     return assign_host_tag_tool(
         host_name_or_id=host_name_or_id,
         tag_name_or_id=tag_name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
 @mcp.tool(
     name="ovirt_host_tag_unassign",
-    description="Unassign an inventory tag from a hypervisor host.",
+    description="Unassign an inventory tag from a hypervisor host. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_host_tag_unassign(
     host_name_or_id: str,
     tag_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagAssignmentResult:
     """Unassign an inventory tag from a host."""
     return unassign_host_tag_tool(
         host_name_or_id=host_name_or_id,
         tag_name_or_id=tag_name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3472,31 +3685,39 @@ def ovirt_user_tag_list(user_name_or_id: str) -> list[TagSummary]:
 
 @mcp.tool(
     name="ovirt_user_tag_assign",
-    description="Assign an inventory tag to an oVirt / OLVM user.",
+    description="Assign an inventory tag to an oVirt / OLVM user. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_user_tag_assign(
     user_name_or_id: str,
     tag_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagAssignmentResult:
     """Assign an inventory tag to a user."""
     return assign_user_tag_tool(
         user_name_or_id=user_name_or_id,
         tag_name_or_id=tag_name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
 @mcp.tool(
     name="ovirt_user_tag_unassign",
-    description="Unassign an inventory tag from an oVirt / OLVM user.",
+    description="Unassign an inventory tag from an oVirt / OLVM user. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_user_tag_unassign(
     user_name_or_id: str,
     tag_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> TagAssignmentResult:
     """Unassign an inventory tag from a user."""
     return unassign_user_tag_tool(
         user_name_or_id=user_name_or_id,
         tag_name_or_id=tag_name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3517,6 +3738,8 @@ def ovirt_host_bond_create(
     bond_name: str,
     slaves: list[str],
     mode: str = "active-backup",
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> HostBondResult:
     """Create a network bond interface on a host."""
     return create_host_bond_tool(
@@ -3524,6 +3747,8 @@ def ovirt_host_bond_create(
         bond_name=bond_name,
         slaves=slaves,
         mode=mode,
+        confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3538,12 +3763,14 @@ def ovirt_host_bond_delete(
     host_name_or_id: str,
     bond_name: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> HostBondResult:
     """Delete a network bond interface from a host."""
     return delete_host_bond_tool(
         host_name_or_id=host_name_or_id,
         bond_name=bond_name,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3608,31 +3835,45 @@ def ovirt_user_get(
     description=(
         "Import and register a user from an authorization domain/realm (e.g. 'internal-authz', LDAP, AD) "
         "into the virtualization engine. Recommended enterprise practice for provisioning dedicated "
-        "least-privilege MCP service accounts (e.g. 'mcp-service')."
+        "least-privilege MCP service accounts (e.g. 'mcp-service'). Supports dry_run and safe-mode confirmation."
     ),
 )
 def ovirt_user_add(
     user_name: str,
     domain: str,
     principal: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> UserResult:
     """Register a new user from an authorization domain into oVirt."""
-    return add_user_tool(user_name=user_name, domain=domain, principal=principal)
+    return add_user_tool(
+        user_name=user_name,
+        domain=domain,
+        principal=principal,
+        confirm=confirm,
+        dry_run=dry_run,
+    )
 
 
 @mcp.tool(
     name="ovirt_user_delete",
     description=(
         "De-register and remove a user account from oVirt / OLVM. "
-        "Protected by Safe Mode (confirm=True required) and lockout protection (rejects deleting admin accounts)."
+        "Protected by Safe Mode (confirm=True required) and lockout protection (rejects deleting admin accounts). "
+        "Supports dry_run simulation."
     ),
 )
 def ovirt_user_delete(
     name_or_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> UserResult:
     """Remove a user account from oVirt / OLVM."""
-    return delete_user_tool(name_or_id=name_or_id, confirm=confirm)
+    return delete_user_tool(
+        name_or_id=name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
+    )
 
 
 @mcp.tool(
@@ -3654,7 +3895,7 @@ def ovirt_role_list(
     description=(
         "Create a new custom authorization role with granular operational permits. "
         "Enables enterprise least-privilege governance (e.g. 'BackupOperator', 'DevOpsEngineer'). "
-        "If administrative=True, requires confirm=True in Safe Mode."
+        "Supports dry_run and safe-mode confirmation."
     ),
 )
 def ovirt_role_add(
@@ -3663,6 +3904,7 @@ def ovirt_role_add(
     administrative: bool = False,
     permits: list[str] | None = None,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> RoleResult:
     """Create a new authorization role."""
     return add_role_tool(
@@ -3671,6 +3913,7 @@ def ovirt_role_add(
         administrative=administrative,
         permits=permits,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3678,15 +3921,21 @@ def ovirt_role_add(
     name="ovirt_role_delete",
     description=(
         "Delete a custom authorization role from oVirt / OLVM. "
-        "Protected by Safe Mode (confirm=True required) and immutability guard (built-in system roles cannot be deleted)."
+        "Protected by Safe Mode (confirm=True required) and immutability guard (built-in system roles cannot be deleted). "
+        "Supports dry_run simulation."
     ),
 )
 def ovirt_role_delete(
     name_or_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> RoleResult:
     """Delete a custom authorization role."""
-    return delete_role_tool(name_or_id=name_or_id, confirm=confirm)
+    return delete_role_tool(
+        name_or_id=name_or_id,
+        confirm=confirm,
+        dry_run=dry_run,
+    )
 
 
 @mcp.tool(
@@ -3711,7 +3960,7 @@ def ovirt_permission_list(
     name="ovirt_permission_add",
     description=(
         "Grant an authorization role to a user on a target entity ('system', 'data_center', 'cluster', "
-        "'vm', 'storage_domain'). Granting administrative roles requires confirm=True in Safe Mode."
+        "'vm', 'storage_domain'). Supports dry_run and safe-mode confirmation."
     ),
 )
 def ovirt_permission_add(
@@ -3720,6 +3969,7 @@ def ovirt_permission_add(
     target_type: str = "system",
     target_name_or_id: str | None = None,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> PermissionResult:
     """Grant an authorization role to a user on a target entity or system-wide."""
     return add_permission_tool(
@@ -3728,6 +3978,7 @@ def ovirt_permission_add(
         target_type=target_type,
         target_name_or_id=target_name_or_id,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3735,15 +3986,20 @@ def ovirt_permission_add(
     name="ovirt_permission_remove",
     description=(
         "Revoke and delete an authorization permission grant from oVirt / OLVM by its permission UUID. "
-        "Requires confirm=True in Safe Mode."
+        "Requires confirm=True in Safe Mode. Supports dry_run simulation."
     ),
 )
 def ovirt_permission_remove(
     permission_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> PermissionResult:
     """Revoke an authorization permission grant."""
-    return remove_permission_tool(permission_id=permission_id, confirm=confirm)
+    return remove_permission_tool(
+        permission_id=permission_id,
+        confirm=confirm,
+        dry_run=dry_run,
+    )
 
 
 # ── Virtual Machine Pool Tools ───────────────────────────────────────────────
@@ -3781,7 +4037,7 @@ def ovirt_vm_pool_get(name_or_id: str) -> VmPoolDetail:
     description=(
         "Create a new Virtual Machine Pool from a template on a cluster. "
         "Allows configuring total size, prestarted standby VMs, max VMs per user, and allocation type. "
-        "Safe Mode protected: requires confirm=True."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without creating the pool."
     ),
 )
 def ovirt_vm_pool_create(
@@ -3794,6 +4050,7 @@ def ovirt_vm_pool_create(
     description: str | None = None,
     pool_type: str = "automatic",
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmPoolResult:
     """Create a new Virtual Machine Pool."""
     return create_vm_pool_tool(
@@ -3806,6 +4063,7 @@ def ovirt_vm_pool_create(
         description=description,
         pool_type=pool_type,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3813,7 +4071,7 @@ def ovirt_vm_pool_create(
     name="ovirt_vm_pool_update",
     description=(
         "Update Virtual Machine Pool capacity (size), prestarted standby count, max VMs per user, or description. "
-        "Altering pool capacity requires confirm=True in Safe Mode."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without updating the pool."
     ),
 )
 def ovirt_vm_pool_update(
@@ -3823,6 +4081,7 @@ def ovirt_vm_pool_update(
     max_user_vms: int | None = None,
     description: str | None = None,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmPoolResult:
     """Update Virtual Machine Pool parameters."""
     return update_vm_pool_tool(
@@ -3832,6 +4091,7 @@ def ovirt_vm_pool_update(
         max_user_vms=max_user_vms,
         description=description,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3839,26 +4099,32 @@ def ovirt_vm_pool_update(
     name="ovirt_vm_pool_delete",
     description=(
         "Delete a Virtual Machine Pool from oVirt / OLVM. "
-        "Destructive action: requires confirm=True in Safe Mode."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without deleting the pool."
     ),
 )
 def ovirt_vm_pool_delete(
     name_or_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmPoolResult:
     """Delete a Virtual Machine Pool."""
-    return delete_vm_pool_tool(name_or_id=name_or_id, confirm=confirm)
+    return delete_vm_pool_tool(name_or_id=name_or_id, confirm=confirm, dry_run=dry_run)
 
 
 @mcp.tool(
     name="ovirt_vm_pool_allocate_vm",
     description=(
-        "Acquire and allocate an available virtual machine from a VM Pool for the caller/user."
+        "Acquire and allocate an available virtual machine from a VM Pool for the caller/user. "
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without allocating a VM."
     ),
 )
-def ovirt_vm_pool_allocate_vm(name_or_id: str) -> VmPoolResult:
+def ovirt_vm_pool_allocate_vm(
+    name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> VmPoolResult:
     """Allocate an available virtual machine from a VM Pool."""
-    return allocate_vm_pool_vm_tool(name_or_id=name_or_id)
+    return allocate_vm_pool_vm_tool(name_or_id=name_or_id, confirm=confirm, dry_run=dry_run)
 
 
 @mcp.tool(
@@ -3889,19 +4155,21 @@ def ovirt_vm_checkpoint_get(
     name="ovirt_vm_checkpoint_delete",
     description=(
         "Delete a CBT checkpoint from a virtual machine (removes block tracking metadata). "
-        "Destructive action: requires confirm=True in Safe Mode."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without deleting."
     ),
 )
 def ovirt_vm_checkpoint_delete(
     vm_name_or_id: str,
     checkpoint_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> BackupOperationResult:
     """Delete a CBT checkpoint from a virtual machine."""
     return delete_vm_checkpoint_tool(
         vm_name_or_id=vm_name_or_id,
         checkpoint_id=checkpoint_id,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3933,7 +4201,7 @@ def ovirt_vm_backup_get(
     name="ovirt_vm_backup_start",
     description=(
         "Initiate a live VM backup session (full backup or incremental CBT backup). "
-        "Mutating action: requires confirm=True in Safe Mode."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without starting the backup."
     ),
 )
 def ovirt_vm_backup_start(
@@ -3942,6 +4210,7 @@ def ovirt_vm_backup_start(
     disk_ids: list[str] | None = None,
     description: str | None = None,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> BackupOperationResult:
     """Initiate a live VM backup session."""
     return start_vm_backup_tool(
@@ -3950,6 +4219,7 @@ def ovirt_vm_backup_start(
         disk_ids=disk_ids,
         description=description,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -3957,19 +4227,21 @@ def ovirt_vm_backup_start(
     name="ovirt_vm_backup_finalize",
     description=(
         "Finalize a VM backup session after data transfer completes (releases scratch disks/merges). "
-        "Mutating action: requires confirm=True in Safe Mode."
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without finalizing."
     ),
 )
 def ovirt_vm_backup_finalize(
     vm_name_or_id: str,
     backup_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> BackupOperationResult:
     """Finalize a VM backup session."""
     return finalize_vm_backup_tool(
         vm_name_or_id=vm_name_or_id,
         backup_id=backup_id,
         confirm=confirm,
+        dry_run=dry_run,
     )
 
 
@@ -4045,6 +4317,7 @@ def ovirt_disk_update(
     wipe_after_delete: bool | None = None,
     shareable: bool | None = None,
     read_only: bool | None = None,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> DiskDetail:
     """Update virtual disk attributes."""
@@ -4055,6 +4328,7 @@ def ovirt_disk_update(
         wipe_after_delete=wipe_after_delete,
         shareable=shareable,
         read_only=read_only,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -4063,7 +4337,8 @@ def ovirt_disk_update(
     name="ovirt_vm_clone",
     description=(
         "Clone an existing virtual machine to create a new independent VM with optional target cluster, "
-        "storage domain, and snapshot collapsing."
+        "storage domain, and snapshot collapsing. "
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without creating the clone."
     ),
 )
 def ovirt_vm_clone(
@@ -4075,6 +4350,7 @@ def ovirt_vm_clone(
     wait: bool = False,
     timeout_seconds: int = 120,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmCloneResult:
     """Clone an existing virtual machine."""
     return clone_vm_tool(
@@ -4086,6 +4362,7 @@ def ovirt_vm_clone(
         wait=wait,
         timeout_seconds=timeout_seconds,
         dry_run=dry_run,
+        confirm=confirm,
     )
 
 
@@ -4116,6 +4393,7 @@ def ovirt_cluster_create(
     memory_overcommit_percent: int | None = None,
     error_handling: str | None = None,
     mac_pool_id: str | None = None,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> ClusterOperationResult:
     """Create a new virtualization cluster."""
@@ -4137,6 +4415,7 @@ def ovirt_cluster_create(
         memory_overcommit_percent=memory_overcommit_percent,
         error_handling=error_handling,
         mac_pool_id=mac_pool_id,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -4169,6 +4448,7 @@ def ovirt_datacenter_create(
     comment: str | None = None,
     compatibility_version: str | None = None,
     quota_mode: str | None = "disabled",
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> DataCenterOperationResult:
     """Create a new Data Center."""
@@ -4179,6 +4459,7 @@ def ovirt_datacenter_create(
         comment=comment,
         compatibility_version=compatibility_version,
         quota_mode=quota_mode,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -4218,6 +4499,7 @@ def ovirt_datacenter_update(
     compatibility_version: str | None = None,
     quota_mode: str | None = None,
     mac_pool_id: str | None = None,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> DataCenterDetail:
     """Update Data Center configuration."""
@@ -4229,6 +4511,7 @@ def ovirt_datacenter_update(
         compatibility_version=compatibility_version,
         quota_mode=quota_mode,
         mac_pool_id=mac_pool_id,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -4248,6 +4531,7 @@ def ovirt_host_update(
     address: str | None = None,
     ssh_port: int | None = None,
     spm_priority: int | None = None,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> HostDetail:
     """Update hypervisor host configuration."""
@@ -4259,13 +4543,17 @@ def ovirt_host_update(
         address=address,
         ssh_port=ssh_port,
         spm_priority=spm_priority,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
 
 @mcp.tool(
     name="ovirt_network_update",
-    description="Update logical network configuration (name, description, comment, VLAN tag, or MTU).",
+    description=(
+        "Update logical network configuration (name, description, comment, VLAN tag, or MTU). "
+        "Supports dry_run and safe-mode confirmation."
+    ),
 )
 def ovirt_network_update(
     name_or_id: str,
@@ -4274,6 +4562,7 @@ def ovirt_network_update(
     comment: str | None = None,
     vlan_tag: int | None = None,
     mtu: int | None = None,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> LogicalNetworkDetail:
     """Update logical network configuration."""
@@ -4284,6 +4573,7 @@ def ovirt_network_update(
         comment=comment,
         vlan_tag=vlan_tag,
         mtu=mtu,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -4297,6 +4587,7 @@ def ovirt_template_update(
     name: str | None = None,
     description: str | None = None,
     comment: str | None = None,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> TemplateDetail:
     """Update virtual machine template properties."""
@@ -4305,6 +4596,7 @@ def ovirt_template_update(
         name=name,
         description=description,
         comment=comment,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -4313,7 +4605,8 @@ def ovirt_template_update(
     name="ovirt_storage_domain_update",
     description=(
         "Update Storage Domain attributes (name, description, comment, warning low space threshold, "
-        "or critical space blocking threshold)."
+        "or critical space blocking threshold). "
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without executing."
     ),
 )
 def ovirt_storage_domain_update(
@@ -4324,6 +4617,7 @@ def ovirt_storage_domain_update(
     warning_low_space_indicator: int | None = None,
     critical_space_action_blocker: int | None = None,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> StorageDomainDetail:
     """Update Storage Domain attributes."""
     return update_storage_domain_tool(
@@ -4334,6 +4628,7 @@ def ovirt_storage_domain_update(
         warning_low_space_indicator=warning_low_space_indicator,
         critical_space_action_blocker=critical_space_action_blocker,
         dry_run=dry_run,
+        confirm=confirm,
     )
 
 
@@ -4368,11 +4663,13 @@ def ovirt_disk_convert(
 )
 def ovirt_disk_lun_refresh(
     name_or_id: str,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> DiskOperationResult:
     """Refresh direct LUN virtual disk."""
     return refresh_disk_lun_tool(
         name_or_id=name_or_id,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -4390,7 +4687,10 @@ def ovirt_storage_domain_unregistered_vms_list(
 
 @mcp.tool(
     name="ovirt_storage_domain_unregistered_vm_register",
-    description="Register an unregistered virtual machine from a storage domain into a target cluster.",
+    description=(
+        "Register an unregistered virtual machine from a storage domain into a target cluster. "
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without executing."
+    ),
 )
 def ovirt_storage_domain_unregistered_vm_register(
     storage_domain: str,
@@ -4400,6 +4700,7 @@ def ovirt_storage_domain_unregistered_vm_register(
     allow_partial_import: bool = False,
     reassign_bad_macs: bool = True,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmCreateResult:
     """Register an unregistered VM into a target cluster."""
     return register_unregistered_vm_tool(
@@ -4410,6 +4711,7 @@ def ovirt_storage_domain_unregistered_vm_register(
         allow_partial_import=allow_partial_import,
         reassign_bad_macs=reassign_bad_macs,
         dry_run=dry_run,
+        confirm=confirm,
     )
 
 
@@ -4441,6 +4743,7 @@ def ovirt_host_approve(
     cluster: str | None = None,
     activate: bool = True,
     reboot: bool = True,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> HostLifecycleResult:
     """Approve a pre-installed hypervisor host."""
@@ -4449,6 +4752,7 @@ def ovirt_host_approve(
         cluster=cluster,
         activate=activate,
         reboot=reboot,
+        confirm=confirm,
         dry_run=dry_run,
     )
 
@@ -4489,13 +4793,17 @@ def ovirt_vm_watchdog_list(
 
 @mcp.tool(
     name="ovirt_vm_watchdog_add",
-    description="Add a hardware watchdog device to a virtual machine.",
+    description=(
+        "Add a hardware watchdog device to a virtual machine. "
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without adding the watchdog."
+    ),
 )
 def ovirt_vm_watchdog_add(
     name_or_id: str,
     model: str = "i6300esb",
     action: str = "reset",
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmHardwareResult:
     """Add a watchdog device to a virtual machine."""
     return add_vm_watchdog_tool(
@@ -4503,6 +4811,7 @@ def ovirt_vm_watchdog_add(
         model=model,
         action=action,
         dry_run=dry_run,
+        confirm=confirm,
     )
 
 
@@ -4538,18 +4847,23 @@ def ovirt_vm_host_device_list(
 
 @mcp.tool(
     name="ovirt_vm_host_device_attach",
-    description="Attach a physical host device (PCI passthrough, SR-IOV vGPU) to a virtual machine.",
+    description=(
+        "Attach a physical host device (PCI passthrough, SR-IOV vGPU) to a virtual machine. "
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without attaching the device."
+    ),
 )
 def ovirt_vm_host_device_attach(
     name_or_id: str,
     host_device_name: str,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmHardwareResult:
     """Attach a physical host device to a virtual machine."""
     return attach_vm_host_device_tool(
         name_or_id=name_or_id,
         host_device_name=host_device_name,
         dry_run=dry_run,
+        confirm=confirm,
     )
 
 
@@ -4574,7 +4888,10 @@ def ovirt_vm_host_device_detach(
 
 @mcp.tool(
     name="ovirt_vm_snapshot_clone",
-    description="Create a new independent virtual machine cloned directly from an existing snapshot.",
+    description=(
+        "Create a new independent virtual machine cloned directly from an existing snapshot. "
+        "In Safe Mode (default), confirm=True is required. Set dry_run=True to preview without cloning."
+    ),
 )
 def ovirt_vm_snapshot_clone(
     name_or_id: str,
@@ -4584,6 +4901,7 @@ def ovirt_vm_snapshot_clone(
     wait: bool = False,
     timeout_seconds: int = 180,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmCloneResult:
     """Clone a new virtual machine from a snapshot."""
     return clone_vm_from_snapshot_tool(
@@ -4594,6 +4912,7 @@ def ovirt_vm_snapshot_clone(
         wait=wait,
         timeout_seconds=timeout_seconds,
         dry_run=dry_run,
+        confirm=confirm,
     )
 
 

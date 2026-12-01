@@ -57,7 +57,8 @@ Modern, production-grade Model Context Protocol (MCP) server for **Oracle Linux 
 - **Audit Entity Correlation (`ovirt_system_events`):** Direct correlation of audit log entries with target UUIDs (`vm_id`, `host_id`, `cluster_id`, `storage_domain_id`) for immediate deep investigation.
 - **Multi-Layer Enterprise Security:**
   - `MCP_READ_ONLY=true`: Hard block against mutating actions.
-  - `MCP_SAFE_MODE=true`: Requires explicit `confirm=True` for destructive actions.
+  - `MCP_SAFE_MODE=true`: Requires explicit `confirm=True` for all 132 state-mutating tools (65 read-only query tools are exempt).
+  - Universal `dry_run=True` pre-flight simulation across all 132 state-mutating tools.
   - Recommended least-privilege service account integration.
 - **Automated TLS Management:** Automatic engine PKI CA download and certificate caching.
 
@@ -233,7 +234,7 @@ If you prefer keeping your entire setup inside your AI client configuration with
 | `OVIRT_TIMEOUT` | int | `30` | Network request timeout in seconds. |
 | `OVIRT_MAX_RETRIES` | int | `3` | Connection retry count with exponential backoff. |
 | `OVIRT_AUDIT_LOG_FILE` | path | `None` | Optional path to an append-only JSON Lines file recording audit logs of all mutations. |
-| `MCP_SAFE_MODE` | bool | `true` | When `true`, destructive actions (stop, reboot, delete) require `confirm=True`. |
+| `MCP_SAFE_MODE` | bool | `true` | When `true`, all 132 state-mutating tools require `confirm=True` (or `dry_run=True` for simulation). |
 | `MCP_READ_ONLY` | bool | `false` | When `true`, all state-modifying actions are strictly prohibited. |
 | `MCP_COMPACT_MODE`| bool | `false` | Default format for `ovirt_vm_get`: `true` for small LLMs, `false` for deep analysis. |
 
@@ -368,16 +369,11 @@ To prevent accidental hypervisor outages from hallucinatory or unintended agent 
 
 #### Dry-Run Execution Simulation (`dry_run=True`)
 
-For operational, lifecycle, storage, and template tools, agents can pass `dry_run=True` to simulate and preview actions before executing them:
-- **Supported Tools:**
-  - **VM Lifecycle & Management:** `ovirt_vm_start`, `ovirt_vm_stop`, `ovirt_vm_shutdown`, `ovirt_vm_reboot`, `ovirt_vm_delete`, `ovirt_vm_migrate`.
-  - **VM Snapshots:** `ovirt_vm_snapshot_create`, `ovirt_vm_snapshot_restore`, `ovirt_vm_snapshot_delete`.
-  - **Virtual Disks:** `ovirt_disk_resize`, `ovirt_disk_move`, `ovirt_disk_sparsify`.
-  - **Templates:** `ovirt_template_create_from_vm`, `ovirt_template_delete`.
-  - **Hypervisor Hosts:** `ovirt_host_maintenance`, `ovirt_host_activate`, `ovirt_host_restart`, `ovirt_host_reinstall`.
-- **Pre-flight Validation:** Verifies host states, cluster constraints, pinned VMs, IPMI fencing configuration, and storage domain requirements.
-- **Bypasses Safe Mode Prompt:** Allows autonomous agents to preview projected outcomes without triggering destructive confirmation gates.
-- **Zero State Impact:** No changes are applied to the hypervisor cluster; returns `dry_run=True` with a detailed outcome description.
+**Every state-mutating tool (all 132 mutating tools across all resource domains)** natively accepts `dry_run=True` and `confirm=True` (while the 65 pure read-only query tools remain exempt):
+- **Universal Coverage:** From VM lifecycle, snapshots, disks, templates, storage domains, and fencing to cluster policy updates (`ovirt_cluster_update`), affinity rules, quotas, networks, tags, and RBAC.
+- **Pre-flight Validation:** Verifies host states, cluster constraints, pinned VMs, IPMI fencing configuration, collision checks, and storage domain requirements before any write occurs.
+- **Bypasses Safe Mode Prompt:** Allows autonomous agents to preview projected outcomes without triggering Safe Mode confirmation gates (`confirm=True`), while still respecting `MCP_READ_ONLY=true`.
+- **Zero State Impact:** No changes are applied to the hypervisor cluster; returns `dry_run=True` with a detailed `[DRY RUN]` outcome description.
 
 #### Enterprise Audit Logging (`OVIRT_AUDIT_LOG_FILE`)
 

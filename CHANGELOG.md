@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.15] - 2026-12-01
+
+### Added
+- **Universal Mutation Safety & Dry-Run Standard Across All 132 Mutating Tools**:
+  - Standardized every state-mutating MCP tool across all resource domains (132 out of 197 tools; 65 pure read-only queries exempt) to expose both `confirm: bool = False` (Safe Mode gate via `MCP_SAFE_MODE=true`) and `dry_run: bool = False` (pre-flight validation and simulation without modifying engine state).
+  - Updated all affected Pydantic result models (`HostUpgradeResult`, `HostBondResult`, `HostIscsiLoginResult`, `HostNetworkSetupResult`, `StorageDomainResult`, `VmUpdateResult`, `VmExportResult`, `VmImportResult`, `VmCreateResult`, `VmPinResult`, `BackupOperationResult`, `VmPoolResult`, `QuotaResult`, `AffinityLabelResult`, `EntityLabelResult`, `AffinityGroupResult`, `TagAssignmentResult`, `TagResult`, `LogicalNetworkResult`, `VmCdromResult`, `VmNicResult`, `UserResult`, `RoleResult`, `PermissionResult`) with `dry_run: bool = False`.
+  - Added `test_all_mutating_tools_have_confirm_and_dry_run` in `tests/unit/test_server.py` and expanded unit test coverage across tool domains (596 passing unit tests total).
+- **Developer Skill & Documentation Alignment**:
+  - Updated `SKILL.md` and `.agents/skills/ovirt-mcp-developer/SKILL.md` with mandatory Tier 3 Universal Mutation Safety & Dry-Run standards.
+  - Updated `README.md` and `TOOLS.md` to reflect universal `confirm` and `dry_run` support across all 132 mutating tools.
+
 ## [0.8.14] - 2026-11-28
 
 ### Added

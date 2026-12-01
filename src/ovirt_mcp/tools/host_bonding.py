@@ -22,6 +22,8 @@ def create_host_bond_tool(
     bond_name: str,
     slaves: list[str],
     mode: str = "active-backup",
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> HostBondResult:
     """Create a bonded network interface on a hypervisor host.
 
@@ -32,11 +34,18 @@ def create_host_bond_tool(
         bond_name: Name for the bond device (e.g. 'bond0').
         slaves: List of physical NIC names to enslave (e.g. ['eth1', 'eth2']).
         mode: Bonding mode policy ('active-backup' / mode 1, '802.3ad' / mode 4 LACP, 'balance-rr' / mode 0).
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
+        dry_run: If True, validates configuration without creating bond.
 
     Returns:
         HostBondResult with bonding outcome.
     """
-    require_mutation_allowed("ovirt_host_bond_create")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"create bond '{bond_name}' on host '{host_name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("ovirt_host_bond_create")
 
     bond_name = bond_name.strip()
     if not bond_name:
@@ -103,6 +112,27 @@ def create_host_bond_tool(
         ),
     )
 
+    if dry_run:
+        audit_log(
+            "ovirt_host_bond_create",
+            bond_name,
+            {"host": str(host.name), "slaves": clean_slaves, "mode": mode, "dry_run": True},
+            "SUCCESS",
+        )
+        return HostBondResult(
+            success=True,
+            host_id=str(host.id),
+            host_name=str(host.name),
+            bond_name=bond_name,
+            slaves=clean_slaves,
+            action="create",
+            dry_run=True,
+            message=(
+                f"[DRY RUN] Network bond '{bond_name}' is valid and would be created on host '{host.name}' "
+                f"with slaves {clean_slaves} (mode: {mode})."
+            ),
+        )
+
     try:
         h_svc.setup_networks(
             modified_bonds=[bond_spec],
@@ -146,6 +176,7 @@ def delete_host_bond_tool(
     host_name_or_id: str,
     bond_name: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> HostBondResult:
     """Delete a network bond interface from a hypervisor host.
 
@@ -155,12 +186,17 @@ def delete_host_bond_tool(
         host_name_or_id: Name or UUID of the hypervisor host.
         bond_name: Name of the bond to dismantle (e.g. 'bond0').
         confirm: Confirmation flag required in safe-mode.
+        dry_run: If True, validates bond removal eligibility without executing.
 
     Returns:
         HostBondResult with removal outcome.
     """
-    require_destructive_confirmation("ovirt_host_bond_delete", confirm)
-    require_mutation_allowed("ovirt_host_bond_delete")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"delete bond '{bond_name}' from host '{host_name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("ovirt_host_bond_delete")
 
     bond_name = bond_name.strip()
     if not bond_name:
@@ -191,6 +227,24 @@ def delete_host_bond_tool(
         raise OvirtValidationError(
             f"Bond interface '{bond_name}' not found on host '{host.name}'.",
             details={"bond_name": bond_name, "host": str(host.name)},
+        )
+
+    if dry_run:
+        audit_log(
+            "ovirt_host_bond_delete",
+            bond_name,
+            {"host": str(host.name), "dry_run": True},
+            "SUCCESS",
+        )
+        return HostBondResult(
+            success=True,
+            host_id=str(host.id),
+            host_name=str(host.name),
+            bond_name=bond_name,
+            slaves=[],
+            action="delete",
+            dry_run=True,
+            message=f"[DRY RUN] Network bond '{bond_name}' is eligible for removal from host '{host.name}'.",
         )
 
     try:

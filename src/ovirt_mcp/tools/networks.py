@@ -121,6 +121,8 @@ def add_vm_nic_tool(
     interface: str = "virtio",
     plugged: bool = True,
     linked: bool = True,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmNicResult:
     """Add a new virtual network interface card (vNIC) to a virtual machine.
 
@@ -131,11 +133,16 @@ def add_vm_nic_tool(
         interface: NIC model interface ('virtio', 'e1000', 'rtl8139_virtio').
         plugged: Whether the vNIC is plugged into the VM slot immediately.
         linked: Whether network link is connected (up).
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate vNIC addition without creating it.
 
     Returns:
         VmNicResult with created vNIC ID, MAC address, and confirmation.
     """
-    require_mutation_allowed("add_vm_nic")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_vm_nic_add", confirmed=confirm)
+    else:
+        require_mutation_allowed("add_vm_nic")
 
     if not name or not name.strip():
         raise OvirtValidationError("vNIC name cannot be empty.")
@@ -163,6 +170,25 @@ def add_vm_nic_tool(
             f"Invalid NIC interface '{interface}'. Valid choices: 'virtio', 'e1000', 'rtl8139_virtio'.",
             details={"interface": interface},
         ) from None
+
+    if dry_run:
+        audit_log(
+            "add_vm_nic",
+            vm_name,
+            {"vm_id": vm_id, "nic_name": name.strip(), "profile": profile, "dry_run": True},
+            "SUCCESS",
+        )
+        return VmNicResult(
+            success=True,
+            action="add",
+            vm_id=vm_id,
+            vm_name=vm_name,
+            nic_id="dry-run-nic-id",
+            nic_name=name.strip(),
+            mac_address=None,
+            message=f"[DRY RUN] vNIC '{name.strip()}' ({interface}) addition to VM '{vm_name}' (profile={profile}) validated.",
+            dry_run=True,
+        )
 
     nic_spec = sdk_types.Nic(
         name=name.strip(),
@@ -211,6 +237,7 @@ def remove_vm_nic_tool(
     name_or_id: str,
     nic_name_or_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmNicResult:
     """Remove a virtual network interface card (vNIC) from a virtual machine.
 
@@ -221,13 +248,17 @@ def remove_vm_nic_tool(
         name_or_id: Display name or UUID of the virtual machine.
         nic_name_or_id: Display name or UUID of the vNIC to remove.
         confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
+        dry_run: If True, validate vNIC removal without deleting it.
 
     Returns:
         VmNicResult with removal confirmation.
     """
-    require_destructive_confirmation(
-        f"remove vNIC '{nic_name_or_id}' from VM '{name_or_id}'", confirmed=confirm
-    )
+    if not dry_run:
+        require_destructive_confirmation(
+            f"remove vNIC '{nic_name_or_id}' from VM '{name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("remove_vm_nic")
 
     client = get_client()
     conn = client.get_connection()
@@ -258,6 +289,24 @@ def remove_vm_nic_tool(
 
     target_nic_id = str(getattr(target_nic, "id", ""))
     target_nic_name = str(getattr(target_nic, "name", target_nic_id))
+
+    if dry_run:
+        audit_log(
+            "remove_vm_nic",
+            vm_name,
+            {"vm_id": vm_id, "nic_id": target_nic_id, "nic_name": target_nic_name, "dry_run": True},
+            "SUCCESS",
+        )
+        return VmNicResult(
+            success=True,
+            action="remove",
+            vm_id=vm_id,
+            vm_name=vm_name,
+            nic_id=target_nic_id,
+            nic_name=target_nic_name,
+            message=f"[DRY RUN] vNIC '{target_nic_name}' ({target_nic_id}) removal from VM '{vm_name}' validated.",
+            dry_run=True,
+        )
 
     try:
         vm_service.nics_service().nic_service(target_nic_id).remove()

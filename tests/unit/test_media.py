@@ -124,7 +124,7 @@ def test_attach_vm_iso_stopped_vm(monkeypatch: pytest.MonkeyPatch) -> None:
     mock_cdrom_svc = mock_vm_service.cdroms_service().cdrom_service("cdrom-0000")
 
     with patch("ovirt_mcp.tools.media.get_client", return_value=mock_client):
-        res = attach_vm_iso_tool("test-vm", iso_file="Rocky-9-x86_64.iso")
+        res = attach_vm_iso_tool("test-vm", iso_file="Rocky-9-x86_64.iso", confirm=True)
 
     assert isinstance(res, VmCdromResult)
     assert res.success is True
@@ -143,7 +143,7 @@ def test_attach_vm_iso_running_vm_hot_swap(monkeypatch: pytest.MonkeyPatch) -> N
     mock_cdrom_svc = mock_vm_service.cdroms_service().cdrom_service("cdrom-0000")
 
     with patch("ovirt_mcp.tools.media.get_client", return_value=mock_client):
-        res = attach_vm_iso_tool("test-vm", iso_file="Rocky-9-x86_64.iso")
+        res = attach_vm_iso_tool("test-vm", iso_file="Rocky-9-x86_64.iso", confirm=True)
 
     assert isinstance(res, VmCdromResult)
     assert res.success is True
@@ -174,7 +174,7 @@ def test_eject_vm_iso_success(monkeypatch: pytest.MonkeyPatch) -> None:
     mock_cdrom_svc = mock_vm_service.cdroms_service().cdrom_service("cdrom-0000")
 
     with patch("ovirt_mcp.tools.media.get_client", return_value=mock_client):
-        res = eject_vm_iso_tool("test-vm")
+        res = eject_vm_iso_tool("test-vm", confirm=True)
 
     assert isinstance(res, VmCdromResult)
     assert res.success is True
@@ -221,3 +221,29 @@ def test_list_storage_isos_success() -> None:
     assert isinstance(res[0], IsoFileInfo)
     assert res[0].name == "OracleLinux-R8-U10.iso"
     assert res[0].storage_domain_name == "ISO"
+
+
+def test_media_safe_mode_and_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "ovirt_mcp.tools.guards.get_config",
+        lambda: OvirtConfig(mcp_read_only=False, mcp_safe_mode=True),
+    )
+    with pytest.raises(OvirtValidationError, match="safe mode is enabled"):
+        attach_vm_iso_tool("test-vm", iso_file="boot.iso", confirm=False)
+
+    with pytest.raises(OvirtValidationError, match="safe mode is enabled"):
+        eject_vm_iso_tool("test-vm", confirm=False)
+
+    mock_client, mock_vm_service, _ = _setup_mock_vm(status_str="up")
+    mock_cdrom_svc = mock_vm_service.cdroms_service().cdrom_service("cdrom-0000")
+
+    with patch("ovirt_mcp.tools.media.get_client", return_value=mock_client):
+        r1 = attach_vm_iso_tool("test-vm", iso_file="boot.iso", dry_run=True)
+        assert r1.dry_run is True
+        assert "[DRY RUN]" in r1.message
+        mock_cdrom_svc.update.assert_not_called()
+
+        r2 = eject_vm_iso_tool("test-vm", dry_run=True)
+        assert r2.dry_run is True
+        assert "[DRY RUN]" in r2.message
+        mock_cdrom_svc.update.assert_not_called()

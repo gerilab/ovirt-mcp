@@ -18,6 +18,7 @@ from ovirt_mcp.tools.templates import (
     delete_template_tool,
     get_template_tool,
     list_templates_tool,
+    update_template_tool,
 )
 
 
@@ -329,3 +330,33 @@ def test_delete_template_blank_guard() -> None:
         pytest.raises(OvirtValidationError, match="Cannot delete system template"),
     ):
         delete_template_tool("Blank", confirm=True)
+
+
+def test_create_template_safe_mode_guard() -> None:
+    mock_cfg = OvirtConfig(
+        ovirt_url="https://olvm.example.com",
+        ovirt_username="admin@internal",
+        ovirt_password=SecretStr("pwd"),
+        mcp_safe_mode=True,
+    )
+    with (
+        patch("ovirt_mcp.config.get_config", return_value=mock_cfg),
+        patch("ovirt_mcp.tools.guards.get_config", return_value=mock_cfg),
+        pytest.raises(OvirtValidationError, match="is destructive or state-mutating"),
+    ):
+        create_template_from_vm_tool("my-vm", "my-template", confirm=False)
+
+
+def test_update_template_safe_mode_guard() -> None:
+    mock_cfg = OvirtConfig(
+        ovirt_url="https://olvm.example.com",
+        ovirt_username="admin@internal",
+        ovirt_password=SecretStr("pwd"),
+        mcp_safe_mode=True,
+    )
+    with (
+        patch("ovirt_mcp.config.get_config", return_value=mock_cfg),
+        patch("ovirt_mcp.tools.guards.get_config", return_value=mock_cfg),
+        pytest.raises(OvirtValidationError, match="is destructive or state-mutating"),
+    ):
+        update_template_tool("my-template", name="new-name", confirm=False)

@@ -226,6 +226,8 @@ def create_quota_tool(
     name: str,
     data_center: str,
     description: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> QuotaResult:
     """Create a new resource quota under a designated Data Center.
 
@@ -233,11 +235,16 @@ def create_quota_tool(
         name: Name for the new quota.
         data_center: Name or UUID of the parent Data Center.
         description: Optional descriptive notes.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate parameters and environment without creating the quota.
 
     Returns:
         QuotaResult with creation outcome.
     """
-    require_mutation_allowed("ovirt_quota_create")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_quota_create", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_quota_create")
 
     name = name.strip()
     if not name:
@@ -259,6 +266,23 @@ def create_quota_tool(
                 f"A quota named '{name}' already exists in Data Center '{dc.name}'.",
                 details={"quota_name": name, "data_center": str(dc.name)},
             )
+
+    if dry_run:
+        audit_log(
+            "ovirt_quota_create",
+            name,
+            {"data_center": str(dc.name), "dry_run": True},
+            "SUCCESS",
+        )
+        return QuotaResult(
+            success=True,
+            quota_id="dry-run-quota-id",
+            quota_name=name,
+            data_center_name=str(dc.name),
+            action="create",
+            message=f"[DRY RUN] Quota '{name}' creation validated in Data Center '{dc.name}'.",
+            dry_run=True,
+        )
 
     try:
         created = quotas_svc.add(
@@ -301,6 +325,7 @@ def delete_quota_tool(
     name_or_id: str,
     data_center: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> QuotaResult:
     """Delete a quota from a Data Center.
 
@@ -310,12 +335,15 @@ def delete_quota_tool(
         name_or_id: Quota name or UUID.
         data_center: Name or UUID of the parent Data Center.
         confirm: Confirmation flag required in safe-mode.
+        dry_run: If True, validate parameters and environment without deleting the quota.
 
     Returns:
         QuotaResult with deletion outcome.
     """
-    require_destructive_confirmation("ovirt_quota_delete", confirm)
-    require_mutation_allowed("ovirt_quota_delete")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_quota_delete", confirm)
+    else:
+        require_mutation_allowed("ovirt_quota_delete")
 
     client = get_client()
     conn = client.get_connection()
@@ -350,6 +378,23 @@ def delete_quota_tool(
         raise OvirtValidationError(
             f"Cannot delete system Default quota in Data Center '{dc.name}'.",
             details={"quota_id": q_id, "data_center": str(dc.name)},
+        )
+
+    if dry_run:
+        audit_log(
+            "ovirt_quota_delete",
+            q_name,
+            {"quota_id": q_id, "data_center": str(dc.name), "dry_run": True},
+            "SUCCESS",
+        )
+        return QuotaResult(
+            success=True,
+            quota_id=q_id,
+            quota_name=q_name,
+            data_center_name=str(dc.name),
+            action="delete",
+            message=f"[DRY RUN] Quota '{q_name}' deletion validated in Data Center '{dc.name}'.",
+            dry_run=True,
         )
 
     try:

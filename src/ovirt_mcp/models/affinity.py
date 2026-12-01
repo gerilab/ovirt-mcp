@@ -28,6 +28,7 @@ class AffinityLabelResult(BaseModel):
     label_name: str = Field(description="Name of the affinity label")
     action: str = Field(description="Action executed: 'create' or 'delete'")
     message: str = Field(description="Human-readable outcome description")
+    dry_run: bool = Field(default=False, description="Whether the operation was a dry run")
 
 
 class EntityLabelResult(BaseModel):
@@ -45,6 +46,7 @@ class EntityLabelResult(BaseModel):
         description="List of all label names currently attached to this entity",
     )
     message: str = Field(description="Human-readable outcome description")
+    dry_run: bool = Field(default=False, description="Whether the operation was a dry run")
 
 
 class AffinityRuleConfig(BaseModel):
@@ -102,3 +104,4 @@ class AffinityGroupResult(BaseModel):
     cluster_name: str = Field(description="Name of the cluster")
     action: str = Field(description="Action executed: 'create', 'update', or 'delete'")
     message: str = Field(description="Human-readable outcome description")
+    dry_run: bool = Field(default=False, description="Whether the operation was a dry run")

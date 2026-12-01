@@ -359,6 +359,7 @@ class HostUpgradeResult(BaseModel):
     reboot_requested: bool = Field(
         default=True, description="Whether host reboot was requested after upgrade"
     )
+    dry_run: bool = Field(default=False, description="Whether this was a dry-run simulation")
     message: str = Field(description="Human-readable outcome and upgrade instructions")
 
 

@@ -346,7 +346,7 @@ def require_mutation_allowed(action_name: str) -> None:
 
 
 def require_destructive_confirmation(action_name: str, confirmed: bool) -> None:
-    """Enforce safe-mode confirmation for high-risk and destructive operations.
+    """Enforce safe-mode confirmation for high-risk, destructive, and state-mutating operations.
 
     Raises:
         OvirtValidationError: If safe mode is active and confirmed is False.
@@ -355,14 +355,18 @@ def require_destructive_confirmation(action_name: str, confirmed: bool) -> None:
     config = get_config()
     if config.mcp_safe_mode and not confirmed:
         msg = (
-            f"Operation '{action_name}' is destructive and safe mode is enabled. "
-            "You must explicitly supply confirm=True to execute this action."
+            f"Operation '{action_name}' is destructive or state-mutating and safe mode is enabled. "
+            "You must explicitly supply confirm=True to execute this action, or pass dry_run=True to simulate it first."
         )
         logger.warning(msg)
         raise OvirtValidationError(
             msg,
             details={"action": action_name, "safe_mode": True, "confirmed": False},
         )
+
+
+# Alias for universal mutation safe mode confirmation
+require_safe_mode_confirmation = require_destructive_confirmation
 
 
 def audit_log(action_name: str, target: str, details: dict[str, Any], status: str) -> None:

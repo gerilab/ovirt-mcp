@@ -209,6 +209,7 @@ def create_template_from_vm_tool(
     description: str | None = None,
     wait: bool = True,
     timeout: int = 300,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> TemplateResult:
     """Create a new reusable template / golden image from an existing virtual machine.
@@ -219,12 +220,16 @@ def create_template_from_vm_tool(
         description: Optional descriptive text.
         wait: Whether to synchronously wait until template provisioning completes.
         timeout: Maximum wait time in seconds.
+        confirm: Confirmation flag required in safe-mode.
         dry_run: If True, validates VM power state and name availability without creating the template.
 
     Returns:
         TemplateResult with creation outcome.
     """
-    require_mutation_allowed("ovirt_template_create_from_vm")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_template_create_from_vm", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_template_create_from_vm")
 
     template_name = template_name.strip()
     if not template_name:
@@ -526,6 +531,7 @@ def update_template_tool(
     name: str | None = None,
     description: str | None = None,
     comment: str | None = None,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> TemplateDetail:
     """Update virtual machine template properties (name, description, or comment).
@@ -535,12 +541,16 @@ def update_template_tool(
         name: Optional updated name for the template.
         description: Optional updated description.
         comment: Optional updated comment.
+        confirm: Confirmation flag required in safe-mode.
         dry_run: If True, validates update parameters without applying changes.
 
     Returns:
         Updated TemplateDetail representation.
     """
-    require_mutation_allowed("update_template")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_template_update", confirm)
+    else:
+        require_mutation_allowed("update_template")
 
     client = get_client()
     conn = client.get_connection()

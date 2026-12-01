@@ -227,16 +227,25 @@ def ovirt_affinity_label_list() -> list[AffinityLabelInfo]:
     return result
 
 
-def ovirt_affinity_label_create(name: str) -> AffinityLabelResult:
+def ovirt_affinity_label_create(
+    name: str,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> AffinityLabelResult:
     """Create a new global Affinity Label.
 
     Args:
         name: Name of the affinity label to create.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate parameters without creating the label.
 
     Returns:
         AffinityLabelResult with creation status.
     """
-    require_mutation_allowed("ovirt_affinity_label_create")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_affinity_label_create", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_affinity_label_create")
 
     name_clean = name.strip()
     if not name_clean:
@@ -254,6 +263,22 @@ def ovirt_affinity_label_create(name: str) -> AffinityLabelResult:
                 f"Affinity label '{name_clean}' already exists (id: {existing.id}).",
                 details={"label_name": name_clean, "label_id": str(existing.id)},
             )
+
+    if dry_run:
+        audit_log(
+            "ovirt_affinity_label_create",
+            name_clean,
+            {"dry_run": True},
+            "SUCCESS",
+        )
+        return AffinityLabelResult(
+            success=True,
+            label_id="dry-run-label-id",
+            label_name=name_clean,
+            action="create",
+            message=f"[DRY RUN] Affinity label '{name_clean}' creation validated.",
+            dry_run=True,
+        )
 
     created = labels_svc.add(sdk_types.AffinityLabel(name=name_clean))
     audit_log(
@@ -276,6 +301,7 @@ def ovirt_affinity_label_delete(
     name_or_id: str,
     confirm: bool = False,
     detach_first: bool = False,
+    dry_run: bool = False,
 ) -> AffinityLabelResult:
     """Delete an existing Affinity Label.
 
@@ -284,11 +310,15 @@ def ovirt_affinity_label_delete(
         confirm: Confirmation flag required in safe-mode.
         detach_first: If True, automatically detaches the label from all assigned hosts and VMs
                      before deleting, avoiding HTTP 409 conflict errors.
+        dry_run: If True, validate deletion criteria without removing the label.
 
     Returns:
         AffinityLabelResult with deletion status.
     """
-    require_destructive_confirmation("ovirt_affinity_label_delete", confirm)
+    if not dry_run:
+        require_destructive_confirmation("ovirt_affinity_label_delete", confirm)
+    else:
+        require_mutation_allowed("ovirt_affinity_label_delete")
 
     client = get_client()
     conn = client.get_connection()
@@ -318,11 +348,28 @@ def ovirt_affinity_label_delete(
                 },
             )
 
-        # Detach automatically when detach_first is True
-        for h in attached_hosts:
-            lbl_svc.hosts_service().host_service(h.id).remove()
-        for v in attached_vms:
-            lbl_svc.vms_service().vm_service(v.id).remove()
+        if not dry_run:
+            # Detach automatically when detach_first is True
+            for h in attached_hosts:
+                lbl_svc.hosts_service().host_service(h.id).remove()
+            for v in attached_vms:
+                lbl_svc.vms_service().vm_service(v.id).remove()
+
+    if dry_run:
+        audit_log(
+            "ovirt_affinity_label_delete",
+            str(label.name),
+            {"label_id": str(label.id), "detach_first": detach_first, "dry_run": True},
+            "SUCCESS",
+        )
+        return AffinityLabelResult(
+            success=True,
+            label_id=str(label.id),
+            label_name=str(label.name),
+            action="delete",
+            message=f"[DRY RUN] Affinity label '{label.name}' deletion validated.",
+            dry_run=True,
+        )
 
     lbl_svc.remove()
     audit_log(
@@ -367,17 +414,27 @@ def ovirt_host_label_list(host_name_or_id: str) -> list[str]:
     return [str(lbl.name or lbl.id) for lbl in labels]
 
 
-def ovirt_host_label_assign(host_name_or_id: str, label_name_or_id: str) -> EntityLabelResult:
+def ovirt_host_label_assign(
+    host_name_or_id: str,
+    label_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> EntityLabelResult:
     """Assign an Affinity Label to a hypervisor host.
 
     Args:
         host_name_or_id: UUID or name of the hypervisor host.
         label_name_or_id: UUID or name of the affinity label to assign.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate assignment without applying changes.
 
     Returns:
         EntityLabelResult detailing assignment status and current labels.
     """
-    require_mutation_allowed("ovirt_host_label_assign")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_host_label_assign", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_host_label_assign")
 
     client = get_client()
     conn = client.get_connection()
@@ -405,6 +462,28 @@ def ovirt_host_label_assign(host_name_or_id: str, label_name_or_id: str) -> Enti
             action="assign",
             current_labels=current_names,
             message=f"Host '{host.name}' already has affinity label '{label.name}'.",
+            dry_run=dry_run,
+        )
+
+    if dry_run:
+        current_names = [str(lbl.name or lbl.id) for lbl in existing]
+        audit_log(
+            "ovirt_host_label_assign",
+            str(host.name),
+            {"label_id": str(label.id), "label_name": str(label.name), "dry_run": True},
+            "SUCCESS",
+        )
+        return EntityLabelResult(
+            success=True,
+            entity_type="host",
+            entity_id=str(host.id),
+            entity_name=str(host.name),
+            label_id=str(label.id),
+            label_name=str(label.name),
+            action="assign",
+            current_labels=current_names,
+            message=f"[DRY RUN] Affinity label '{label.name}' assignment to host '{host.name}' validated.",
+            dry_run=True,
         )
 
     h_labels_svc.add(sdk_types.AffinityLabel(id=label.id))
@@ -430,17 +509,27 @@ def ovirt_host_label_assign(host_name_or_id: str, label_name_or_id: str) -> Enti
     )
 
 
-def ovirt_host_label_unassign(host_name_or_id: str, label_name_or_id: str) -> EntityLabelResult:
+def ovirt_host_label_unassign(
+    host_name_or_id: str,
+    label_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> EntityLabelResult:
     """Unassign an Affinity Label from a hypervisor host (reversible counterpart of assign).
 
     Args:
         host_name_or_id: UUID or name of the hypervisor host.
         label_name_or_id: UUID or name of the affinity label to remove.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate unassignment without applying changes.
 
     Returns:
         EntityLabelResult detailing unassignment status and remaining labels.
     """
-    require_mutation_allowed("ovirt_host_label_unassign")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_host_label_unassign", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_host_label_unassign")
 
     client = get_client()
     conn = client.get_connection()
@@ -469,6 +558,28 @@ def ovirt_host_label_unassign(host_name_or_id: str, label_name_or_id: str) -> En
             action="unassign",
             current_labels=current_names,
             message=f"Host '{host.name}' does not have affinity label '{label.name}'. No action taken.",
+            dry_run=dry_run,
+        )
+
+    if dry_run:
+        current_names = [str(lbl.name or lbl.id) for lbl in existing]
+        audit_log(
+            "ovirt_host_label_unassign",
+            str(host.name),
+            {"label_id": str(label.id), "label_name": str(label.name), "dry_run": True},
+            "SUCCESS",
+        )
+        return EntityLabelResult(
+            success=True,
+            entity_type="host",
+            entity_id=str(host.id),
+            entity_name=str(host.name),
+            label_id=str(label.id),
+            label_name=str(label.name),
+            action="unassign",
+            current_labels=current_names,
+            message=f"[DRY RUN] Affinity label '{label.name}' unassignment from host '{host.name}' validated.",
+            dry_run=True,
         )
 
     h_labels_svc.label_service(label.id).remove()
@@ -520,17 +631,27 @@ def ovirt_vm_label_list(vm_name_or_id: str) -> list[str]:
     return [str(lbl.name or lbl.id) for lbl in labels]
 
 
-def ovirt_vm_label_assign(vm_name_or_id: str, label_name_or_id: str) -> EntityLabelResult:
+def ovirt_vm_label_assign(
+    vm_name_or_id: str,
+    label_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> EntityLabelResult:
     """Assign an Affinity Label to a virtual machine.
 
     Args:
         vm_name_or_id: UUID or name of the virtual machine.
         label_name_or_id: UUID or name of the affinity label to assign.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate assignment without applying changes.
 
     Returns:
         EntityLabelResult detailing assignment status and current labels.
     """
-    require_mutation_allowed("ovirt_vm_label_assign")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_vm_label_assign", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_vm_label_assign")
 
     client = get_client()
     conn = client.get_connection()
@@ -558,6 +679,28 @@ def ovirt_vm_label_assign(vm_name_or_id: str, label_name_or_id: str) -> EntityLa
             action="assign",
             current_labels=current_names,
             message=f"VM '{vm.name}' already has affinity label '{label.name}'.",
+            dry_run=dry_run,
+        )
+
+    if dry_run:
+        current_names = [str(lbl.name or lbl.id) for lbl in existing]
+        audit_log(
+            "ovirt_vm_label_assign",
+            str(vm.name),
+            {"label_id": str(label.id), "label_name": str(label.name), "dry_run": True},
+            "SUCCESS",
+        )
+        return EntityLabelResult(
+            success=True,
+            entity_type="vm",
+            entity_id=str(vm.id),
+            entity_name=str(vm.name),
+            label_id=str(label.id),
+            label_name=str(label.name),
+            action="assign",
+            current_labels=current_names,
+            message=f"[DRY RUN] Affinity label '{label.name}' assignment to VM '{vm.name}' validated.",
+            dry_run=True,
         )
 
     v_labels_svc.add(sdk_types.AffinityLabel(id=label.id))
@@ -583,17 +726,27 @@ def ovirt_vm_label_assign(vm_name_or_id: str, label_name_or_id: str) -> EntityLa
     )
 
 
-def ovirt_vm_label_unassign(vm_name_or_id: str, label_name_or_id: str) -> EntityLabelResult:
+def ovirt_vm_label_unassign(
+    vm_name_or_id: str,
+    label_name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> EntityLabelResult:
     """Unassign an Affinity Label from a virtual machine (reversible counterpart of assign).
 
     Args:
         vm_name_or_id: UUID or name of the virtual machine.
         label_name_or_id: UUID or name of the affinity label to remove.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate unassignment without applying changes.
 
     Returns:
         EntityLabelResult detailing unassignment status and remaining labels.
     """
-    require_mutation_allowed("ovirt_vm_label_unassign")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_vm_label_unassign", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_vm_label_unassign")
 
     client = get_client()
     conn = client.get_connection()
@@ -622,6 +775,28 @@ def ovirt_vm_label_unassign(vm_name_or_id: str, label_name_or_id: str) -> Entity
             action="unassign",
             current_labels=current_names,
             message=f"VM '{vm.name}' does not have affinity label '{label.name}'. No action taken.",
+            dry_run=dry_run,
+        )
+
+    if dry_run:
+        current_names = [str(lbl.name or lbl.id) for lbl in existing]
+        audit_log(
+            "ovirt_vm_label_unassign",
+            str(vm.name),
+            {"label_id": str(label.id), "label_name": str(label.name), "dry_run": True},
+            "SUCCESS",
+        )
+        return EntityLabelResult(
+            success=True,
+            entity_type="vm",
+            entity_id=str(vm.id),
+            entity_name=str(vm.name),
+            label_id=str(label.id),
+            label_name=str(label.name),
+            action="unassign",
+            current_labels=current_names,
+            message=f"[DRY RUN] Affinity label '{label.name}' unassignment from VM '{vm.name}' validated.",
+            dry_run=True,
         )
 
     v_labels_svc.label_service(label.id).remove()
@@ -742,6 +917,8 @@ def ovirt_cluster_affinity_group_create(
     hosts: list[str] | None = None,
     vm_labels: list[str] | None = None,
     host_labels: list[str] | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> AffinityGroupResult:
     """Create a new Affinity Group in a cluster.
 
@@ -760,11 +937,16 @@ def ovirt_cluster_affinity_group_create(
         hosts: Optional list of Host names or UUIDs to include in this group.
         vm_labels: Optional list of VM affinity label names or UUIDs.
         host_labels: Optional list of Host affinity label names or UUIDs.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate group creation without creating it.
 
     Returns:
         AffinityGroupResult with status and created group UUID.
     """
-    require_mutation_allowed("ovirt_cluster_affinity_group_create")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_cluster_affinity_group_create", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_cluster_affinity_group_create")
 
     name_clean = name.strip()
     if not name_clean:
@@ -841,6 +1023,31 @@ def ovirt_cluster_affinity_group_create(
         host_labels=sdk_host_labels if sdk_host_labels else None,
     )
 
+    if dry_run:
+        audit_log(
+            "ovirt_cluster_affinity_group_create",
+            name_clean,
+            {
+                "cluster_id": str(cluster.id),
+                "vm_positive": vm_positive,
+                "host_positive": host_positive,
+                "dry_run": True,
+            },
+            "SUCCESS",
+        )
+        return AffinityGroupResult(
+            success=True,
+            group_id="dry-run-group-id",
+            group_name=name_clean,
+            cluster_id=str(cluster.id),
+            cluster_name=str(cluster.name),
+            action="create",
+            message=(
+                f"[DRY RUN] Affinity group '{name_clean}' creation validated in cluster '{cluster.name}'."
+            ),
+            dry_run=True,
+        )
+
     created = ag_svc.add(new_ag)
     audit_log(
         "ovirt_cluster_affinity_group_create",
@@ -884,6 +1091,8 @@ def ovirt_cluster_affinity_group_update(
     hosts: list[str] | None = None,
     vm_labels: list[str] | None = None,
     host_labels: list[str] | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> AffinityGroupResult:
     """Update settings, rules, or members of an existing Affinity Group.
 
@@ -903,11 +1112,16 @@ def ovirt_cluster_affinity_group_update(
         hosts: New complete list of member Hosts (replaces current list if provided).
         vm_labels: New complete list of member VM labels.
         host_labels: New complete list of member Host labels.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate group update without applying changes.
 
     Returns:
         AffinityGroupResult with update status.
     """
-    require_mutation_allowed("ovirt_cluster_affinity_group_update")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_cluster_affinity_group_update", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_cluster_affinity_group_update")
 
     client = get_client()
     conn = client.get_connection()
@@ -1019,6 +1233,29 @@ def ovirt_cluster_affinity_group_update(
             sdk_host_labels.append(sdk_types.AffinityLabel(id=target_lbl.id))
         update_kwargs["host_labels"] = sdk_host_labels
 
+    if dry_run:
+        audit_log(
+            "ovirt_cluster_affinity_group_update",
+            str(ag.name),
+            {
+                "group_id": str(ag.id),
+                "cluster_id": str(cluster.id),
+                "updated_fields": list(update_kwargs.keys()),
+                "dry_run": True,
+            },
+            "SUCCESS",
+        )
+        return AffinityGroupResult(
+            success=True,
+            group_id=str(ag.id),
+            group_name=str(name or ag.name),
+            cluster_id=str(cluster.id),
+            cluster_name=str(cluster.name),
+            action="update",
+            message=f"[DRY RUN] Affinity group '{name or ag.name}' update validated in cluster '{cluster.name}'.",
+            dry_run=True,
+        )
+
     ag_svc.group_service(ag.id).update(sdk_types.AffinityGroup(**update_kwargs))
 
     audit_log(
@@ -1047,6 +1284,7 @@ def ovirt_cluster_affinity_group_delete(
     cluster_name_or_id: str,
     group_name_or_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> AffinityGroupResult:
     """Delete an Affinity Group from a cluster.
 
@@ -1054,11 +1292,15 @@ def ovirt_cluster_affinity_group_delete(
         cluster_name_or_id: UUID or name of the cluster.
         group_name_or_id: UUID or name of the affinity group to delete.
         confirm: Confirmation flag required in safe-mode.
+        dry_run: If True, validate group deletion without removing it.
 
     Returns:
         AffinityGroupResult with deletion status.
     """
-    require_destructive_confirmation("ovirt_cluster_affinity_group_delete", confirm)
+    if not dry_run:
+        require_destructive_confirmation("ovirt_cluster_affinity_group_delete", confirm)
+    else:
+        require_mutation_allowed("ovirt_cluster_affinity_group_delete")
 
     client = get_client()
     conn = client.get_connection()
@@ -1070,6 +1312,24 @@ def ovirt_cluster_affinity_group_delete(
     ag_svc = c_svc.affinity_groups_service()
 
     ag = _find_affinity_group_by_id_or_name(ag_svc, group_name_or_id)
+
+    if dry_run:
+        audit_log(
+            "ovirt_cluster_affinity_group_delete",
+            str(ag.name),
+            {"group_id": str(ag.id), "cluster_id": str(cluster.id), "dry_run": True},
+            "SUCCESS",
+        )
+        return AffinityGroupResult(
+            success=True,
+            group_id=str(ag.id),
+            group_name=str(ag.name),
+            cluster_id=str(cluster.id),
+            cluster_name=str(cluster.name),
+            action="delete",
+            message=f"[DRY RUN] Affinity group '{ag.name}' deletion validated from cluster '{cluster.name}'.",
+            dry_run=True,
+        )
 
     ag_svc.group_service(ag.id).remove()
 

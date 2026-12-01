@@ -203,6 +203,8 @@ def create_logical_network_tool(
     vlan_id: int | None = None,
     mtu: int | None = None,
     description: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> LogicalNetworkResult:
     """Create a new logical network with optional VLAN tagging and custom MTU.
 
@@ -212,11 +214,16 @@ def create_logical_network_tool(
         vlan_id: Optional 802.1Q VLAN encapsulation tag (1-4094).
         mtu: Optional MTU payload size (e.g. 1500, 9000 for jumbo frames).
         description: Optional descriptive text.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate network creation without creating it.
 
     Returns:
         LogicalNetworkResult with creation outcome.
     """
-    require_mutation_allowed("ovirt_network_create")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_network_create", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_network_create")
 
     name = name.strip()
     if not name:
@@ -245,6 +252,23 @@ def create_logical_network_tool(
                 f"A logical network named '{name}' already exists in Data Center '{dc.name}'.",
                 details={"network_name": name, "data_center": str(dc.name)},
             )
+
+    if dry_run:
+        audit_log(
+            "ovirt_network_create",
+            name,
+            {"data_center": str(dc.name), "vlan_id": vlan_id, "dry_run": True},
+            "SUCCESS",
+        )
+        return LogicalNetworkResult(
+            success=True,
+            network_id="dry-run-network-id",
+            network_name=name,
+            data_center_name=str(dc.name),
+            action="create",
+            message=f"[DRY RUN] Logical network '{name}' creation validated in Data Center '{dc.name}'.",
+            dry_run=True,
+        )
 
     net_kwargs: dict[str, object] = {
         "name": name,
@@ -292,6 +316,7 @@ def delete_logical_network_tool(
     name_or_id: str,
     data_center: str | None = None,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> LogicalNetworkResult:
     """Delete a logical network from oVirt / OLVM.
 
@@ -302,12 +327,15 @@ def delete_logical_network_tool(
         name_or_id: Network name or UUID.
         data_center: Optional Data Center name or UUID scoping the search.
         confirm: Confirmation flag required in safe-mode.
+        dry_run: If True, validate network deletion without deleting it.
 
     Returns:
         LogicalNetworkResult with deletion outcome.
     """
-    require_destructive_confirmation("ovirt_network_delete", confirm)
-    require_mutation_allowed("ovirt_network_delete")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_network_delete", confirm)
+    else:
+        require_mutation_allowed("ovirt_network_delete")
 
     client = get_client()
     conn = client.get_connection()
@@ -345,6 +373,23 @@ def delete_logical_network_tool(
             dc_name = str(dc_res.name)
         except Exception:
             pass
+
+    if dry_run:
+        audit_log(
+            "ovirt_network_delete",
+            net_name,
+            {"network_id": net_id, "data_center": dc_name, "dry_run": True},
+            "SUCCESS",
+        )
+        return LogicalNetworkResult(
+            success=True,
+            network_id=net_id,
+            network_name=net_name,
+            data_center_name=dc_name,
+            action="delete",
+            message=f"[DRY RUN] Logical network '{net_name}' deletion validated from Data Center '{dc_name}'.",
+            dry_run=True,
+        )
 
     try:
         nets_svc.network_service(net_id).remove()
@@ -384,6 +429,7 @@ def update_logical_network_tool(
     comment: str | None = None,
     vlan_tag: int | None = None,
     mtu: int | None = None,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> LogicalNetworkDetail:
     """Update logical network configuration (name, description, comment, VLAN tag, or MTU).
@@ -395,12 +441,16 @@ def update_logical_network_tool(
         comment: Optional updated comment.
         vlan_tag: Optional updated 802.1Q VLAN ID (0-4094).
         mtu: Optional updated MTU in bytes (e.g. 1500 or 9000).
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
         dry_run: If True, validates update parameters without applying changes.
 
     Returns:
         Updated LogicalNetworkDetail representation.
     """
-    require_mutation_allowed("update_network")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_network_update", confirmed=confirm)
+    else:
+        require_mutation_allowed("update_network")
 
     client = get_client()
     conn = client.get_connection()

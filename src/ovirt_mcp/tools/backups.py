@@ -15,6 +15,7 @@ from ovirt_mcp.models.backup import (
 from ovirt_mcp.tools.guards import (
     audit_log,
     require_destructive_confirmation,
+    require_mutation_allowed,
     require_vm_status,
 )
 
@@ -170,6 +171,7 @@ def delete_vm_checkpoint_tool(
     vm_name_or_id: str,
     checkpoint_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> BackupOperationResult:
     """Delete a CBT checkpoint from a virtual machine (removes block tracking metadata).
 
@@ -177,14 +179,18 @@ def delete_vm_checkpoint_tool(
         vm_name_or_id: Virtual machine name or UUID.
         checkpoint_id: UUID of the checkpoint to delete.
         confirm: Confirmation flag required when MCP Safe Mode is enabled.
+        dry_run: If True, validates preconditions without deleting the checkpoint.
 
     Returns:
         BackupOperationResult confirming deletion.
     """
-    require_destructive_confirmation(
-        f"Delete CBT checkpoint '{checkpoint_id}' on VM '{vm_name_or_id}'",
-        confirm,
-    )
+    if not dry_run:
+        require_destructive_confirmation(
+            f"Delete CBT checkpoint '{checkpoint_id}' on VM '{vm_name_or_id}'",
+            confirm,
+        )
+    else:
+        require_mutation_allowed("delete_vm_checkpoint")
 
     client = get_client()
     conn = client.get_connection()
@@ -195,6 +201,23 @@ def delete_vm_checkpoint_tool(
     cp_service = (
         vms_service.vm_service(vm.id).checkpoints_service().checkpoint_service(checkpoint_id)
     )
+
+    if dry_run:
+        audit_log(
+            "delete_vm_checkpoint",
+            f"{vm_name}:{checkpoint_id}",
+            {"vm_id": str(vm.id), "checkpoint_id": checkpoint_id, "dry_run": True},
+            "SUCCESS",
+        )
+        return BackupOperationResult(
+            status="deleted",
+            vm_id=str(vm.id),
+            vm_name=vm_name,
+            checkpoint_id=checkpoint_id,
+            dry_run=True,
+            message=f"[DRY RUN] CBT checkpoint '{checkpoint_id}' deletion validated for VM '{vm_name}'.",
+        )
+
     try:
         cp_service.remove()
         audit_log(
@@ -208,6 +231,7 @@ def delete_vm_checkpoint_tool(
             vm_id=str(vm.id),
             vm_name=vm_name,
             checkpoint_id=checkpoint_id,
+            dry_run=False,
             message=f"CBT checkpoint '{checkpoint_id}' deleted successfully from VM '{vm_name}'.",
         )
     except Exception as e:
@@ -272,6 +296,7 @@ def start_vm_backup_tool(
     disk_ids: list[str] | None = None,
     description: str | None = None,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> BackupOperationResult:
     """Initiate a live VM backup session (full backup or incremental CBT backup).
 
@@ -281,14 +306,18 @@ def start_vm_backup_tool(
         disk_ids: Optional list of disk UUIDs to include. If omitted, all VM disks are backed up.
         description: Optional comment or description for this backup.
         confirm: Confirmation flag required when MCP Safe Mode is enabled.
+        dry_run: If True, validates preconditions without starting the backup session.
 
     Returns:
         BackupOperationResult with the newly created backup ID and phase.
     """
-    require_destructive_confirmation(
-        f"Initiate live VM backup on '{vm_name_or_id}'",
-        confirm,
-    )
+    if not dry_run:
+        require_destructive_confirmation(
+            f"Initiate live VM backup on '{vm_name_or_id}'",
+            confirm,
+        )
+    else:
+        require_mutation_allowed("start_vm_backup")
 
     client = get_client()
     conn = client.get_connection()
@@ -296,6 +325,24 @@ def start_vm_backup_tool(
     vm = client.find_resource_by_id_or_name(vms_service, vm_name_or_id, "vm")
     vm_name = str(getattr(vm, "name", vm.id))
     require_vm_status(vm_name, getattr(vm, "status", None), ("up",), action_name="start_vm_backup")
+
+    if dry_run:
+        audit_log(
+            "start_vm_backup",
+            vm_name,
+            {"vm_id": str(vm.id), "from_checkpoint_id": from_checkpoint_id, "dry_run": True},
+            "SUCCESS",
+        )
+        return BackupOperationResult(
+            status="initiated",
+            vm_id=str(vm.id),
+            vm_name=vm_name,
+            backup_id="00000000-0000-0000-0000-000000000000",
+            checkpoint_id=from_checkpoint_id,
+            phase="dry_run",
+            dry_run=True,
+            message=f"[DRY RUN] Live backup session validated for VM '{vm_name}'.",
+        )
 
     backup_kwargs: dict[str, Any] = {}
     if from_checkpoint_id:
@@ -327,6 +374,7 @@ def start_vm_backup_tool(
             backup_id=b_id,
             checkpoint_id=to_cp,
             phase=phase,
+            dry_run=False,
             message=f"Live backup session '{b_id}' initiated for VM '{vm_name}' (phase: {phase}).",
         )
     except Exception as e:
@@ -344,6 +392,7 @@ def finalize_vm_backup_tool(
     vm_name_or_id: str,
     backup_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> BackupOperationResult:
     """Finalize a VM backup session after data transfer completes (releases scratch disks/merges).
 
@@ -351,20 +400,41 @@ def finalize_vm_backup_tool(
         vm_name_or_id: Virtual machine name or UUID.
         backup_id: UUID of the backup session to finalize.
         confirm: Confirmation flag required when MCP Safe Mode is enabled.
+        dry_run: If True, validates preconditions without finalizing the backup session.
 
     Returns:
         BackupOperationResult confirming finalization.
     """
-    require_destructive_confirmation(
-        f"Finalize VM backup '{backup_id}' on VM '{vm_name_or_id}'",
-        confirm,
-    )
+    if not dry_run:
+        require_destructive_confirmation(
+            f"Finalize VM backup '{backup_id}' on VM '{vm_name_or_id}'",
+            confirm,
+        )
+    else:
+        require_mutation_allowed("finalize_vm_backup")
 
     client = get_client()
     conn = client.get_connection()
     vms_service = conn.system_service().vms_service()
     vm = client.find_resource_by_id_or_name(vms_service, vm_name_or_id, "vm")
     vm_name = str(getattr(vm, "name", vm.id))
+
+    if dry_run:
+        audit_log(
+            "finalize_vm_backup",
+            f"{vm_name}:{backup_id}",
+            {"vm_id": str(vm.id), "backup_id": backup_id, "dry_run": True},
+            "SUCCESS",
+        )
+        return BackupOperationResult(
+            status="finalized",
+            vm_id=str(vm.id),
+            vm_name=vm_name,
+            backup_id=backup_id,
+            phase="finalizing",
+            dry_run=True,
+            message=f"[DRY RUN] Live backup finalization validated for VM '{vm_name}' (backup_id: {backup_id}).",
+        )
 
     backup_service = vms_service.vm_service(vm.id).backups_service().backup_service(backup_id)
     try:
@@ -381,6 +451,7 @@ def finalize_vm_backup_tool(
             vm_name=vm_name,
             backup_id=backup_id,
             phase="finalizing",
+            dry_run=False,
             message=f"Live backup session '{backup_id}' on VM '{vm_name}' successfully triggered finalization.",
         )
     except Exception as e:

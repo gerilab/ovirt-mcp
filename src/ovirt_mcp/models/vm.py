@@ -634,6 +634,10 @@ class VmCreateResult(BaseModel):
     status: str = Field(description="Initial power state (usually 'down' or 'image_locked')")
     memory_mb: int = Field(description="Allocated memory in megabytes")
     cpu_cores: int = Field(description="Total vCPU count")
+    dry_run: bool = Field(
+        default=False,
+        description="Whether this action was simulated in dry_run mode without execution",
+    )
     message: str = Field(description="Human-readable outcome description")
 
 
@@ -684,6 +688,10 @@ class VmPinResult(BaseModel):
     affinity: str = Field(description="Placement affinity: 'pinned' or 'migratable'")
     pinned_hosts: list[str] = Field(
         default_factory=list, description="List of host names the VM is pinned to"
+    )
+    dry_run: bool = Field(
+        default=False,
+        description="Whether this action was simulated in dry_run mode without execution",
     )
     message: str = Field(description="Human-readable outcome description")
 

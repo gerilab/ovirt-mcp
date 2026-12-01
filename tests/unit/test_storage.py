@@ -416,3 +416,59 @@ def test_storage_domain_delete_success(mock_client: tuple[MagicMock, MagicMock])
     assert res.success is True
     assert res.action == "delete"
     sd_svc.remove.assert_called_once()
+
+
+def test_storage_domain_delete_dry_run(mock_client: tuple[MagicMock, MagicMock]) -> None:
+    client, sys_svc = mock_client
+    sds_svc = sys_svc.storage_domains_service.return_value
+    dcs_svc = sys_svc.data_centers_service.return_value
+    hosts_svc = sys_svc.hosts_service.return_value
+
+    mock_sd = MagicMock()
+    mock_sd.id = "sd-1"
+    mock_sd.name = "UnattachedNFS"
+    client.find_resource_by_id_or_name.return_value = mock_sd
+    dcs_svc.list.return_value = []
+    hosts_svc.list.return_value = []
+
+    sd_svc = MagicMock()
+    sds_svc.storage_domain_service.return_value = sd_svc
+
+    with (
+        patch("ovirt_mcp.tools.storage.get_client", return_value=client),
+        patch("ovirt_mcp.tools.guards.get_config", return_value=OvirtConfig(mcp_safe_mode=True)),
+    ):
+        # Even with safe mode True and confirm False, dry_run=True should succeed
+        res = ovirt_storage_domain_delete("UnattachedNFS", confirm=False, dry_run=True)
+
+    assert res.success is True
+    assert res.dry_run is True
+    assert "[DRY RUN]" in res.message
+    sd_svc.remove.assert_not_called()
+
+
+def test_storage_domain_detach_dry_run(mock_client: tuple[MagicMock, MagicMock]) -> None:
+    client, sys_svc = mock_client
+    dcs_svc = sys_svc.data_centers_service.return_value
+
+    mock_sd = MagicMock()
+    mock_sd.id = "sd-1"
+    mock_sd.name = "TestNFS"
+    mock_dc = MagicMock()
+    mock_dc.id = "dc-1"
+    mock_dc.name = "DefaultDC"
+
+    client.find_resource_by_id_or_name.side_effect = [mock_sd, mock_dc]
+    attached_sd_svc = MagicMock()
+    attached_sd_svc.get.return_value = MagicMock(status="maintenance")
+    dcs_svc.data_center_service.return_value.storage_domains_service.return_value.storage_domain_service.return_value = attached_sd_svc
+
+    with (
+        patch("ovirt_mcp.tools.storage.get_client", return_value=client),
+        patch("ovirt_mcp.tools.guards.get_config", return_value=OvirtConfig(mcp_safe_mode=True)),
+    ):
+        res = ovirt_storage_domain_detach("TestNFS", "DefaultDC", dry_run=True)
+
+    assert res.success is True
+    assert res.dry_run is True
+    attached_sd_svc.remove.assert_not_called()

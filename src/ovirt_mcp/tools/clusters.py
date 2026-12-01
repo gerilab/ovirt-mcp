@@ -769,6 +769,8 @@ def update_cluster_tool(
     skip_fencing_if_connectivity_broken: bool | None = None,
     skip_fencing_if_sd_active: bool | None = None,
     firewall_type: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> ClusterDetail:
     """Update settings, live migration policies, scheduling policies, fencing, and metadata for a cluster.
 
@@ -815,7 +817,10 @@ def update_cluster_tool(
         raise OvirtValidationError(f"Cluster '{name_or_id}' not found.")
 
     c_id = str(cluster.id)
-    require_mutation_allowed("update_cluster")
+    if not dry_run:
+        require_destructive_confirmation(f"update cluster '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("update_cluster")
 
     # Resolve scheduling policy name if provided
     if scheduling_policy_name and not scheduling_policy_id:
@@ -935,6 +940,47 @@ def update_cluster_tool(
 
     if not cluster_kwargs:
         raise OvirtValidationError("At least one cluster attribute must be specified for update.")
+
+    if dry_run:
+        audit_log(
+            "update_cluster",
+            c_id,
+            {
+                "cluster_name": getattr(cluster, "name", c_id),
+                "fields": list(cluster_kwargs.keys()),
+                "dry_run": True,
+            },
+            "SUCCESS",
+        )
+        current = get_cluster_tool(c_id)
+        current_dict = current.model_dump()
+        if name is not None:
+            current_dict["name"] = name
+        if description is not None:
+            current_dict["description"] = description
+        if comment is not None:
+            current_dict["comment"] = comment
+        if cpu_type is not None:
+            current_dict["cpu_type"] = cpu_type
+        if compatibility_version is not None:
+            current_dict["compatibility_version"] = compatibility_version
+        if ballooning_enabled is not None:
+            current_dict["ballooning_enabled"] = ballooning_enabled
+        if ha_reservation is not None:
+            current_dict["ha_reservation"] = ha_reservation
+        if ksm_enabled is not None:
+            current_dict["ksm_enabled"] = ksm_enabled
+        if memory_overcommit_percent is not None:
+            current_dict["memory_overcommit_percent"] = memory_overcommit_percent
+        if switch_type is not None:
+            current_dict["switch_type"] = switch_type
+        if fencing_enabled is not None:
+            current_dict["fencing_enabled"] = fencing_enabled
+        if scheduling_policy_id is not None:
+            current_dict["scheduling_policy_id"] = scheduling_policy_id
+        if scheduling_policy_name is not None:
+            current_dict["scheduling_policy_name"] = scheduling_policy_name
+        return ClusterDetail(**current_dict)
 
     c_service = clusters_service.cluster_service(c_id)
     update_obj = sdk_types.Cluster(**cluster_kwargs)
@@ -1131,6 +1177,7 @@ def create_cluster_tool(
     memory_overcommit_percent: int | None = None,
     error_handling: str | None = None,
     mac_pool_id: str | None = None,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> ClusterOperationResult:
     """Create a new virtualization cluster in oVirt / OLVM.
@@ -1153,12 +1200,16 @@ def create_cluster_tool(
         memory_overcommit_percent: Memory overcommit allowance percentage (e.g. 100, 150, 200).
         error_handling: Strategy upon VM deployment error ('migrate', 'do_not_migrate', 'migrate_highly_available').
         mac_pool_id: UUID of default MAC address pool.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         dry_run: If True, validates configuration and pre-conditions without creating.
 
     Returns:
         ClusterOperationResult with created cluster ID and status.
     """
-    require_mutation_allowed("create_cluster")
+    if not dry_run:
+        require_destructive_confirmation(f"create cluster '{name}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("create_cluster")
 
     client = get_client()
     conn = client.get_connection()

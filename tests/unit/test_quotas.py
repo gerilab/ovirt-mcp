@@ -187,3 +187,50 @@ def test_delete_quota_safe_mode_guard() -> None:
         pytest.raises(OvirtValidationError, match="Operation 'ovirt_quota_delete' is destructive"),
     ):
         delete_quota_tool("DevQuota", "DefaultDC", confirm=False)
+
+
+def test_create_quota_dry_run() -> None:
+    mock_client = MagicMock()
+    mock_conn = MagicMock()
+    mock_dcs_svc = MagicMock()
+    mock_dc = MagicMock(id="dc-1", name="DefaultDC")
+    mock_dc_svc = MagicMock()
+    mock_quotas_svc = MagicMock()
+    mock_quotas_svc.list.return_value = []
+
+    mock_client.get_connection.return_value = mock_conn
+    mock_conn.system_service().data_centers_service.return_value = mock_dcs_svc
+    mock_client.find_resource_by_id_or_name.return_value = mock_dc
+    mock_dcs_svc.data_center_service.return_value = mock_dc_svc
+    mock_dc_svc.quotas_service.return_value = mock_quotas_svc
+
+    with patch("ovirt_mcp.tools.quotas.get_client", return_value=mock_client):
+        res = create_quota_tool("NewQuota", "DefaultDC", dry_run=True)
+        assert res.success is True
+        assert res.dry_run is True
+        assert "[DRY RUN]" in res.message
+        mock_quotas_svc.add.assert_not_called()
+
+
+def test_delete_quota_dry_run() -> None:
+    mock_client = MagicMock()
+    mock_conn = MagicMock()
+    mock_dcs_svc = MagicMock()
+    mock_dc = MagicMock(id="dc-1", name="DefaultDC")
+    mock_dc_svc = MagicMock()
+    mock_quotas_svc = MagicMock()
+    mock_quota = MagicMock(id="q-1", name="DevQuota")
+    mock_quotas_svc.quota_service.return_value.get.return_value = mock_quota
+
+    mock_client.get_connection.return_value = mock_conn
+    mock_conn.system_service().data_centers_service.return_value = mock_dcs_svc
+    mock_client.find_resource_by_id_or_name.return_value = mock_dc
+    mock_dcs_svc.data_center_service.return_value = mock_dc_svc
+    mock_dc_svc.quotas_service.return_value = mock_quotas_svc
+
+    with patch("ovirt_mcp.tools.quotas.get_client", return_value=mock_client):
+        res = delete_quota_tool("DevQuota", "DefaultDC", dry_run=True)
+        assert res.success is True
+        assert res.dry_run is True
+        assert "[DRY RUN]" in res.message
+        mock_quotas_svc.quota_service("q-1").remove.assert_not_called()

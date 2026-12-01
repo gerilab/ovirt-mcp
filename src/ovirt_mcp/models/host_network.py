@@ -55,6 +55,7 @@ class HostIscsiLoginResult(BaseModel):
     target: str = Field(description="iSCSI Target IQN logged into")
     address: str = Field(description="IP address or hostname of the iSCSI portal")
     port: int = Field(default=3260, description="iSCSI portal TCP port")
+    dry_run: bool = Field(default=False, description="Whether this was a dry-run simulation")
     message: str = Field(description="Human-readable outcome description")
 
 
@@ -65,6 +66,7 @@ class HostNetworkSetupResult(BaseModel):
     host_id: str = Field(description="UUID of the hypervisor host")
     host_name: str = Field(description="Name of the hypervisor host")
     action: str = Field(description="Action executed: 'attach_network', 'detach_network', etc.")
+    dry_run: bool = Field(default=False, description="Whether this was a dry-run simulation")
     message: str = Field(description="Human-readable outcome description")
 
 
@@ -79,4 +81,5 @@ class HostBondResult(BaseModel):
         default_factory=list, description="Slave physical interfaces in the bond"
     )
     action: str = Field(description="Action executed: 'create' or 'delete'")
+    dry_run: bool = Field(default=False, description="Whether this was a dry-run simulation")
     message: str = Field(description="Human-readable outcome description")

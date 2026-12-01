@@ -12,7 +12,12 @@ from ovirt_mcp.models.host_network import (
     HostNetworkAttachmentInfo,
     HostNetworkSetupResult,
 )
-from ovirt_mcp.tools.guards import audit_log, require_host_status, require_mutation_allowed
+from ovirt_mcp.tools.guards import (
+    audit_log,
+    require_destructive_confirmation,
+    require_host_status,
+    require_mutation_allowed,
+)
 
 logger = logging.getLogger("ovirt_mcp.tools.hosts_network")
 
@@ -177,6 +182,8 @@ def ovirt_host_iscsi_login(
     port: int = 3260,
     username: str | None = None,
     password: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> HostIscsiLoginResult:
     """Log in to an iSCSI target portal from a hypervisor host.
 
@@ -190,11 +197,18 @@ def ovirt_host_iscsi_login(
         port: iSCSI portal port (default: 3260).
         username: Optional CHAP username.
         password: Optional CHAP password.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
+        dry_run: If True, validates connection parameters without initiating login.
 
     Returns:
         HostIscsiLoginResult with login outcome.
     """
-    require_mutation_allowed("ovirt_host_iscsi_login")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"iSCSI login on host '{host_name_or_id}' to target '{target}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("ovirt_host_iscsi_login")
 
     client = get_client()
     conn = client.get_connection()
@@ -223,6 +237,27 @@ def ovirt_host_iscsi_login(
         username=username,
         password=password,
     )
+
+    if dry_run:
+        audit_log(
+            "ovirt_host_iscsi_login",
+            str(host.name),
+            {"address": addr_clean, "port": port, "target": target_clean, "dry_run": True},
+            "SUCCESS",
+        )
+        return HostIscsiLoginResult(
+            success=True,
+            host_id=str(host.id),
+            host_name=str(host.name),
+            target=target_clean,
+            address=addr_clean,
+            port=port,
+            dry_run=True,
+            message=(
+                f"[DRY RUN] Hypervisor host '{host.name}' is eligible to log in to iSCSI target '{target_clean}' "
+                f"at portal '{addr_clean}:{port}'."
+            ),
+        )
 
     try:
         h_svc.iscsi_login(iscsi=iscsi_details)
@@ -264,6 +299,8 @@ def ovirt_host_iscsi_login(
 def ovirt_host_network_sync(
     host_name_or_id: str,
     network_attachment_id: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> HostNetworkSetupResult:
     """Synchronize out-of-sync network attachments on a hypervisor host.
 
@@ -274,11 +311,18 @@ def ovirt_host_network_sync(
         host_name_or_id: UUID or name of the hypervisor host.
         network_attachment_id: Optional UUID of a specific attachment to synchronize.
                                If omitted, synchronizes all out-of-sync attachments on the host.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
+        dry_run: If True, validates network synchronization without modifying host interfaces.
 
     Returns:
         HostNetworkSetupResult with outcome.
     """
-    require_mutation_allowed("ovirt_host_network_sync")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"synchronize network attachments on host '{host_name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("ovirt_host_network_sync")
 
     client = get_client()
     conn = client.get_connection()
@@ -318,6 +362,22 @@ def ovirt_host_network_sync(
             host_name=str(host.name),
             action="sync_networks",
             message=f"All network attachments on host '{host.name}' are already in-sync. No action needed.",
+        )
+
+    if dry_run:
+        audit_log(
+            "ovirt_host_network_sync",
+            str(host.name),
+            {"synchronized_attachments_count": len(sync_targets), "dry_run": True},
+            "SUCCESS",
+        )
+        return HostNetworkSetupResult(
+            success=True,
+            host_id=str(host.id),
+            host_name=str(host.name),
+            action="sync_networks",
+            dry_run=True,
+            message=f"[DRY RUN] {len(sync_targets)} network attachment(s) on host '{host.name}' would be synchronized.",
         )
 
     h_svc.setup_networks(

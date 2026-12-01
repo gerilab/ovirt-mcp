@@ -39,6 +39,7 @@ def update_vm_tool(
     delete_protected: bool | None = None,
     cluster: str | None = None,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmUpdateResult:
     """Update virtual machine compute resources, CPU topology, RAM, description, HA, or cluster assignment.
 
@@ -58,17 +59,15 @@ def update_vm_tool(
         delete_protected: Enable or disable protection against accidental VM deletion.
         cluster: Target cluster name or UUID to migrate/move the VM to (requires VM to be down).
         confirm: Confirmation flag required in Safe Mode when modifying compute hardware.
+        dry_run: If True, validates update parameters and preconditions without modifying the VM.
 
     Returns:
         VmUpdateResult with confirmed resource values.
     """
-    require_mutation_allowed("update_vm")
-
-    # If altering hardware resources (CPU, RAM), enforce Safe Mode confirmation
-    if any(param is not None for param in (memory_mb, cpu_cores, cpu_sockets, cpu_threads)):
-        require_destructive_confirmation(
-            f"update compute hardware resources for VM '{name_or_id}'", confirmed=confirm
-        )
+    if not dry_run:
+        require_destructive_confirmation(f"update VM '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("update_vm")
 
     client = get_client()
     conn = client.get_connection()
@@ -182,6 +181,29 @@ def update_vm_tool(
 
     if not update_kwargs:
         raise OvirtValidationError("No resource parameters were provided to update.")
+
+    if dry_run:
+        audit_log(
+            "update_vm",
+            vm_name,
+            {"vm_id": vm_id, "params": str(update_kwargs), "dry_run": True},
+            "SUCCESS",
+        )
+        return VmUpdateResult(
+            success=True,
+            vm_id=vm_id,
+            vm_name=str(name or vm_name),
+            memory_mb=effective_mem_mb,
+            cpu_cores=cpu_cores,
+            cpu_sockets=cpu_sockets,
+            ha_enabled=ha_enabled,
+            description=description,
+            comment=comment,
+            delete_protected=delete_protected,
+            cluster=target_cluster_name,
+            dry_run=True,
+            message=f"[DRY RUN] VM '{vm_name}' update validated successfully with parameters: {list(update_kwargs.keys())}.",
+        )
 
     vm_spec = sdk_types.Vm(**update_kwargs)
 

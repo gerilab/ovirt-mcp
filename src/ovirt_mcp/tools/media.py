@@ -7,7 +7,11 @@ import ovirtsdk4.types as sdk_types
 from ovirt_mcp.client import get_client
 from ovirt_mcp.client.exceptions import OvirtMCPError, OvirtValidationError
 from ovirt_mcp.models.media import IsoFileInfo, VmCdromInfo, VmCdromResult
-from ovirt_mcp.tools.guards import audit_log, require_mutation_allowed
+from ovirt_mcp.tools.guards import (
+    audit_log,
+    require_destructive_confirmation,
+    require_mutation_allowed,
+)
 
 logger = logging.getLogger("ovirt_mcp.tools.media")
 
@@ -61,6 +65,8 @@ def attach_vm_iso_tool(
     iso_file: str,
     cdrom_id: str | None = None,
     current: bool | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmCdromResult:
     """Attach / mount an ISO image into a virtual machine's CD-ROM drive.
 
@@ -71,11 +77,16 @@ def attach_vm_iso_tool(
         current: If True, applies media change to currently running VM (hot-swap).
                  If False, applies only to persistent configuration for next boot.
                  If None (default), automatically applies to both live and persistent when VM is up.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate CD-ROM attachment without changing VM media.
 
     Returns:
         VmCdromResult with operation status and mounted ISO file name.
     """
-    require_mutation_allowed("attach_vm_iso")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_vm_iso_attach", confirmed=confirm)
+    else:
+        require_mutation_allowed("attach_vm_iso")
 
     if not iso_file or not iso_file.strip():
         raise OvirtValidationError("ISO file name cannot be empty.")
@@ -110,6 +121,35 @@ def attach_vm_iso_tool(
 
     status_obj = getattr(vm, "status", None)
     vm_is_up = getattr(status_obj, "value", str(status_obj or "")).lower() == "up"
+
+    if dry_run:
+        hot_swapped = current if current is not None else vm_is_up
+        audit_log(
+            "attach_vm_iso",
+            vm_name,
+            {
+                "vm_id": vm_id,
+                "cdrom_id": target_cd_id,
+                "iso_file": iso_file.strip(),
+                "hot_swapped": hot_swapped,
+                "dry_run": True,
+            },
+            "SUCCESS",
+        )
+        return VmCdromResult(
+            success=True,
+            action="attach",
+            vm_id=vm_id,
+            vm_name=vm_name,
+            cdrom_id=target_cd_id,
+            iso_file=iso_file.strip(),
+            current=hot_swapped,
+            message=(
+                f"[DRY RUN] ISO '{iso_file.strip()}' attachment to CD-ROM '{target_cd_id}' "
+                f"on VM '{vm_name}' validated (hot_swap={hot_swapped})."
+            ),
+            dry_run=True,
+        )
 
     cdrom_spec = sdk_types.Cdrom(
         file=sdk_types.File(id=iso_file.strip()),
@@ -176,6 +216,8 @@ def eject_vm_iso_tool(
     name_or_id: str,
     cdrom_id: str | None = None,
     current: bool | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmCdromResult:
     """Eject / unmount any mounted ISO media from a virtual machine's CD-ROM drive.
 
@@ -185,11 +227,16 @@ def eject_vm_iso_tool(
         current: If True, applies media eject to currently running VM (hot-eject).
                  If False, applies only to persistent configuration.
                  If None (default), automatically applies to both live and persistent when VM is up.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate CD-ROM ejection without changing VM media.
 
     Returns:
         VmCdromResult with operation status and empty iso_file.
     """
-    require_mutation_allowed("eject_vm_iso")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_vm_iso_eject", confirmed=confirm)
+    else:
+        require_mutation_allowed("eject_vm_iso")
 
     client = get_client()
     conn = client.get_connection()
@@ -221,6 +268,34 @@ def eject_vm_iso_tool(
 
     status_obj = getattr(vm, "status", None)
     vm_is_up = getattr(status_obj, "value", str(status_obj or "")).lower() == "up"
+
+    if dry_run:
+        hot_swapped = current if current is not None else vm_is_up
+        audit_log(
+            "eject_vm_iso",
+            vm_name,
+            {
+                "vm_id": vm_id,
+                "cdrom_id": target_cd_id,
+                "hot_swapped": hot_swapped,
+                "dry_run": True,
+            },
+            "SUCCESS",
+        )
+        return VmCdromResult(
+            success=True,
+            action="eject",
+            vm_id=vm_id,
+            vm_name=vm_name,
+            cdrom_id=target_cd_id,
+            iso_file=None,
+            current=hot_swapped,
+            message=(
+                f"[DRY RUN] ISO ejection from CD-ROM '{target_cd_id}' "
+                f"on VM '{vm_name}' validated (hot_swap={hot_swapped})."
+            ),
+            dry_run=True,
+        )
 
     # In oVirt, an empty File(id="") or empty file ejects the disc
     empty_cdrom_spec = sdk_types.Cdrom(

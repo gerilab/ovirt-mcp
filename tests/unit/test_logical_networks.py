@@ -17,6 +17,7 @@ from ovirt_mcp.tools.logical_networks import (
     delete_logical_network_tool,
     get_logical_network_tool,
     list_logical_networks_tool,
+    update_logical_network_tool,
 )
 
 
@@ -192,3 +193,68 @@ def test_get_logical_network_success() -> None:
     assert detail.usages == ["vm"]
     assert detail.vnic_profiles == ["vlan-prod-profile"]
     assert detail.permissions_count == 1
+
+
+def test_logical_networks_safe_mode_guards() -> None:
+    mock_cfg = OvirtConfig(
+        ovirt_url="https://olvm-engine.example.com/ovirt-engine/api",
+        ovirt_username="admin@internal",
+        ovirt_password=SecretStr("pwd"),
+        mcp_safe_mode=True,
+    )
+    with (
+        patch("ovirt_mcp.config.get_config", return_value=mock_cfg),
+        patch("ovirt_mcp.tools.guards.get_config", return_value=mock_cfg),
+    ):
+        for call in (
+            lambda: create_logical_network_tool("vlan-new", "DefaultDC", confirm=False),
+            lambda: delete_logical_network_tool("vlan-old", confirm=False),
+            lambda: update_logical_network_tool("vlan-old", description="new", confirm=False),
+        ):
+            with pytest.raises(OvirtValidationError, match="safe mode is enabled"):
+                call()
+
+
+def test_logical_networks_dry_run_modes() -> None:
+    mock_client = MagicMock()
+    mock_conn = MagicMock()
+    mock_sys = MagicMock()
+    mock_nets_svc = MagicMock()
+    mock_dcs_svc = MagicMock()
+
+    mock_client.get_connection.return_value = mock_conn
+    mock_conn.system_service.return_value = mock_sys
+    mock_sys.networks_service.return_value = mock_nets_svc
+    mock_sys.data_centers_service.return_value = mock_dcs_svc
+
+    mock_dc = MagicMock(id="dc-1")
+    mock_dc.name = "DefaultDC"
+    mock_net = MagicMock(id="net-1")
+    mock_net.name = "vlan-prod"
+    mock_net.data_center.id = "dc-1"
+    mock_dcs_svc.data_center_service.return_value.get.return_value = mock_dc
+
+    def _find(svc: MagicMock, ident: str, res_type: str) -> MagicMock:
+        return mock_dc if res_type == "data center" else mock_net
+
+    mock_client.find_resource_by_id_or_name.side_effect = _find
+    mock_nets_svc.list.return_value = []
+
+    mock_cfg = OvirtConfig(
+        ovirt_url="https://olvm-engine.example.com/ovirt-engine/api",
+        ovirt_username="admin@internal",
+        ovirt_password=SecretStr("pwd"),
+        mcp_safe_mode=True,
+    )
+
+    with (
+        patch("ovirt_mcp.tools.logical_networks.get_client", return_value=mock_client),
+        patch("ovirt_mcp.tools.guards.get_config", return_value=mock_cfg),
+    ):
+        r1 = create_logical_network_tool("vlan-new", "DefaultDC", dry_run=True)
+        assert r1.dry_run is True
+        mock_nets_svc.add.assert_not_called()
+
+        r2 = delete_logical_network_tool("vlan-prod", dry_run=True)
+        assert r2.dry_run is True
+        mock_nets_svc.network_service.return_value.remove.assert_not_called()

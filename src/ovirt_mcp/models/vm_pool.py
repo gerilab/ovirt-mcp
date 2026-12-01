@@ -55,4 +55,7 @@ class VmPoolResult(BaseModel):
     allocated_vm_name: str | None = Field(
         default=None, description="Name of the assigned VM if an allocation occurred"
     )
+    dry_run: bool = Field(
+        default=False, description="Whether this was a dry-run simulation without execution"
+    )
     message: str = Field(description="Human-readable outcome description")

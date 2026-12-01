@@ -194,6 +194,8 @@ def attach_vm_disk_tool(
     bootable: bool = False,
     active: bool = True,
     read_only: bool = False,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmDiskAttachmentResult:
     """Attach an existing floating virtual disk to a virtual machine.
 
@@ -204,11 +206,18 @@ def attach_vm_disk_tool(
         bootable: Whether to mark this disk as the primary bootable device.
         active: Whether to activate (plug) the disk immediately.
         read_only: Whether to mount the disk as read-only.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
+        dry_run: If True, validates attachment eligibility without executing.
 
     Returns:
         VmDiskAttachmentResult with attachment confirmation.
     """
-    require_mutation_allowed("attach_vm_disk")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"attach disk '{disk_id}' to VM '{name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("attach_vm_disk")
 
     client = get_client()
     conn = client.get_connection()
@@ -264,6 +273,24 @@ def attach_vm_disk_tool(
         read_only=read_only,
     )
 
+    if dry_run:
+        audit_log(
+            "attach_vm_disk",
+            vm_name,
+            {"vm_id": vm_id, "disk_id": disk_id, "interface": interface, "dry_run": True},
+            "SUCCESS",
+        )
+        return VmDiskAttachmentResult(
+            success=True,
+            action="attach",
+            vm_id=vm_id,
+            vm_name=vm_name,
+            disk_id=disk_id,
+            disk_name=disk_name,
+            interface=interface.lower(),
+            message=f"[DRY RUN] Disk '{disk_name}' ({disk_id}) is eligible to attach to VM '{vm_name}' (interface={interface}).",
+        )
+
     try:
         created = vm_service.disk_attachments_service().add(attachment_spec)
         att_id = str(getattr(created, "id", disk_id))
@@ -303,6 +330,7 @@ def detach_vm_disk_tool(
     confirm: bool = False,
     wait: bool = False,
     timeout_seconds: int = 60,
+    dry_run: bool = False,
 ) -> VmDiskAttachmentResult:
     """Detach a virtual disk from a virtual machine without deleting the underlying storage image.
 
@@ -315,13 +343,17 @@ def detach_vm_disk_tool(
         confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         wait: If True, blocks until the disk is confirmed detached from the VM.
         timeout_seconds: Maximum time to wait if wait=True.
+        dry_run: If True, validates detachment eligibility without executing.
 
     Returns:
         VmDiskAttachmentResult with outcome confirmation.
     """
-    require_destructive_confirmation(
-        f"detach disk '{disk_id}' from VM '{name_or_id}'", confirmed=confirm
-    )
+    if not dry_run:
+        require_destructive_confirmation(
+            f"detach disk '{disk_id}' from VM '{name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("detach_vm_disk")
 
     client = get_client()
     conn = client.get_connection()
@@ -354,6 +386,22 @@ def detach_vm_disk_tool(
 
     target_att_id = str(getattr(target_att, "id", disk_id))
     att_service = vm_service.disk_attachments_service().attachment_service(target_att_id)
+
+    if dry_run:
+        audit_log(
+            "detach_vm_disk",
+            vm_name,
+            {"vm_id": vm_id, "disk_id": disk_id, "dry_run": True},
+            "SUCCESS",
+        )
+        return VmDiskAttachmentResult(
+            success=True,
+            action="detach",
+            vm_id=vm_id,
+            vm_name=vm_name,
+            disk_id=disk_id,
+            message=f"[DRY RUN] Disk '{disk_id}' is eligible to detach from VM '{vm_name}'.",
+        )
 
     try:
         # detach_only=True ensures the disk data is preserved in storage domain
@@ -424,6 +472,8 @@ def create_vm_disk_tool(
     active: bool = True,
     wait: bool = False,
     timeout_seconds: int = 120,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> VmDiskAttachmentResult:
     """Create a new virtual disk and attach it directly to a virtual machine.
 
@@ -438,11 +488,19 @@ def create_vm_disk_tool(
         active: Whether to activate (plug) the disk immediately.
         wait: If True, blocks until the disk creation completes and reaches 'ok' status.
         timeout_seconds: Maximum time to wait if wait=True.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
+        dry_run: If True, validates configuration without creating disk.
 
     Returns:
         VmDiskAttachmentResult with created disk details.
     """
-    require_mutation_allowed("create_vm_disk")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"create disk '{disk_name or 'unnamed'}' ({size_gb}GB) on VM '{name_or_id}'",
+            confirmed=confirm,
+        )
+    else:
+        require_mutation_allowed("create_vm_disk")
 
     if size_gb <= 0:
         raise OvirtValidationError(f"Disk size must be greater than 0 GB, got {size_gb}.")
@@ -498,6 +556,30 @@ def create_vm_disk_tool(
         bootable=bootable,
         active=active,
     )
+
+    if dry_run:
+        audit_log(
+            "create_vm_disk",
+            vm_name,
+            {
+                "vm_id": vm_id,
+                "size_gb": size_gb,
+                "storage_domain": storage_domain,
+                "disk_name": actual_disk_name,
+                "dry_run": True,
+            },
+            "SUCCESS",
+        )
+        return VmDiskAttachmentResult(
+            success=True,
+            action="create",
+            vm_id=vm_id,
+            vm_name=vm_name,
+            disk_id="dry-run-disk-id",
+            disk_name=actual_disk_name,
+            interface=interface.lower(),
+            message=f"[DRY RUN] Disk '{actual_disk_name}' ({size_gb}GB, {disk_format}) is valid and would be created and attached to VM '{vm_name}'.",
+        )
 
     try:
         created = vm_service.disk_attachments_service().add(attachment_spec)
@@ -567,6 +649,8 @@ def create_disk_tool(
     active: bool = True,
     wait: bool = False,
     timeout_seconds: int = 120,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> DiskCreateResult | VmDiskAttachmentResult:
     """Create a new virtual disk (floating or attached to a virtual machine).
 
@@ -584,6 +668,8 @@ def create_disk_tool(
         active: Whether to activate/plug immediately (if attaching to VM).
         wait: If True, blocks until disk creation finishes and reaches 'ok' status.
         timeout_seconds: Maximum time to wait if wait=True.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
+        dry_run: If True, validates configuration without creating disk.
 
     Returns:
         DiskCreateResult (if floating) or VmDiskAttachmentResult (if attached to VM).
@@ -600,9 +686,17 @@ def create_disk_tool(
             active=active,
             wait=wait,
             timeout_seconds=timeout_seconds,
+            confirm=confirm,
+            dry_run=dry_run,
         )
 
-    require_mutation_allowed("ovirt_disk_create")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"create floating disk '{disk_name or 'unnamed'}' ({size_gb}GB)",
+            confirmed=confirm,
+        )
+    else:
+        require_mutation_allowed("ovirt_disk_create")
 
     if size_gb <= 0:
         raise OvirtValidationError(f"Disk size must be greater than 0 GB, got {size_gb}.")
@@ -635,6 +729,28 @@ def create_disk_tool(
         provisioned_size=size_gb * (1024**3),
         storage_domains=[sdk_types.StorageDomain(id=sd_id)],
     )
+
+    if dry_run:
+        audit_log(
+            "ovirt_disk_create",
+            actual_disk_name,
+            {
+                "size_gb": size_gb,
+                "storage_domain": storage_domain,
+                "dry_run": True,
+            },
+            "SUCCESS",
+        )
+        return DiskCreateResult(
+            success=True,
+            action="create",
+            disk_id="dry-run-disk-id",
+            disk_name=actual_disk_name,
+            provisioned_size_gb=float(size_gb),
+            storage_domain=str(getattr(sd, "name", storage_domain)),
+            disk_format=disk_format.lower(),
+            message=f"[DRY RUN] Floating virtual disk '{actual_disk_name}' ({size_gb}GB, {disk_format}) is valid and would be created on storage domain '{getattr(sd, 'name', storage_domain)}'.",
+        )
 
     try:
         created = disks_service.add(disk_spec)
@@ -989,6 +1105,7 @@ def move_disk_tool(
     storage_domain_name_or_id: str,
     wait: bool = True,
     timeout: int = 300,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> DiskOperationResult:
     """Move a virtual disk to a different Storage Domain (live or offline storage migration).
@@ -998,12 +1115,19 @@ def move_disk_tool(
         storage_domain_name_or_id: Target Storage Domain name or UUID.
         wait: Whether to synchronously wait for the migration to complete.
         timeout: Maximum time in seconds to wait for migration.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         dry_run: If True, validates storage domain target without initiating migration.
 
     Returns:
         DiskOperationResult with migration outcome.
     """
-    require_mutation_allowed("ovirt_disk_move")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"move disk '{disk_name_or_id}' to storage domain '{storage_domain_name_or_id}'",
+            confirmed=confirm,
+        )
+    else:
+        require_mutation_allowed("ovirt_disk_move")
 
     client = get_client()
     conn = client.get_connection()
@@ -1124,6 +1248,8 @@ def copy_disk_tool(
     new_alias: str | None = None,
     wait: bool = True,
     timeout: int = 300,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> DiskOperationResult:
     """Copy / clone a virtual disk to a different Storage Domain.
 
@@ -1133,11 +1259,19 @@ def copy_disk_tool(
         new_alias: Optional new display name / alias for the copied disk.
         wait: Whether to synchronously wait for the copy to complete.
         timeout: Maximum wait time in seconds.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
+        dry_run: If True, validates copy eligibility without executing.
 
     Returns:
         DiskOperationResult with clone outcome.
     """
-    require_mutation_allowed("ovirt_disk_copy")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"copy disk '{disk_name_or_id}' to storage domain '{storage_domain_name_or_id}'",
+            confirmed=confirm,
+        )
+    else:
+        require_mutation_allowed("ovirt_disk_copy")
 
     client = get_client()
     conn = client.get_connection()
@@ -1172,6 +1306,33 @@ def copy_disk_tool(
     copy_kwargs: dict[str, Any] = {"storage_domain": sdk_types.StorageDomain(id=target_sd.id)}
     if new_alias:
         copy_kwargs["disk"] = sdk_types.Disk(alias=new_alias.strip())
+
+    if dry_run:
+        audit_log(
+            "ovirt_disk_copy",
+            str(disk.name),
+            {
+                "disk_id": str(disk.id),
+                "source_domain": src_sd_name,
+                "target_domain": str(target_sd.name),
+                "new_alias": new_alias,
+                "dry_run": True,
+            },
+            "SUCCESS",
+        )
+        return DiskOperationResult(
+            success=True,
+            disk_id=str(disk.id),
+            disk_name=str(new_alias or disk.name),
+            action="copy",
+            source_storage_domain=src_sd_name,
+            target_storage_domain=str(target_sd.name),
+            dry_run=True,
+            message=(
+                f"[DRY RUN] Virtual disk '{disk.name}' ({disk.id}) is eligible for copy to "
+                f"Storage Domain '{target_sd.name}' (alias: '{new_alias or disk.name}')."
+            ),
+        )
 
     disk_svc = disks_svc.disk_service(disk.id)
     disk_svc.copy(**copy_kwargs)
@@ -1221,6 +1382,7 @@ def sparsify_disk_tool(
     disk_name_or_id: str,
     wait: bool = True,
     timeout: int = 300,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> DiskOperationResult:
     """Reclaim zeroed blocks from a thin-provisioned virtual disk (fstrim / sparsify).
@@ -1229,12 +1391,16 @@ def sparsify_disk_tool(
         disk_name_or_id: Name or UUID of the virtual disk to sparsify.
         wait: Whether to synchronously wait for the operation to complete.
         timeout: Maximum wait time in seconds.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         dry_run: If True, validates disk eligibility (raw format) without sparsifying.
 
     Returns:
         DiskOperationResult with sparsify outcome.
     """
-    require_mutation_allowed("ovirt_disk_sparsify")
+    if not dry_run:
+        require_destructive_confirmation(f"sparsify disk '{disk_name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("ovirt_disk_sparsify")
 
     client = get_client()
     conn = client.get_connection()
@@ -1721,18 +1887,25 @@ def convert_disk_tool(
 
 def refresh_disk_lun_tool(
     name_or_id: str,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> DiskOperationResult:
     """Refresh the size and underlying volume status of a direct LUN virtual disk.
 
     Args:
         name_or_id: Display name or UUID of the direct LUN disk.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         dry_run: If True, simulates without executing refresh.
 
     Returns:
         DiskOperationResult with refresh status.
     """
-    require_mutation_allowed("refresh_disk_lun")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"refresh direct LUN disk '{name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("refresh_disk_lun")
 
     client = get_client()
     conn = client.get_connection()
@@ -1795,6 +1968,7 @@ def update_disk_tool(
     wipe_after_delete: bool | None = None,
     shareable: bool | None = None,
     read_only: bool | None = None,
+    confirm: bool = False,
     dry_run: bool = False,
 ) -> DiskDetail:
     """Update virtual disk attributes (alias/name, description, wipe_after_delete, shareable, read_only).
@@ -1806,12 +1980,16 @@ def update_disk_tool(
         wipe_after_delete: Whether to zero-out / scrub disk blocks upon deletion.
         shareable: Whether the disk can be attached to multiple VMs simultaneously.
         read_only: Whether the disk is attached in read-only mode.
+        confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         dry_run: If True, validates changes without applying them.
 
     Returns:
         Updated DiskDetail representation.
     """
-    require_mutation_allowed("update_disk")
+    if not dry_run:
+        require_destructive_confirmation(f"update disk '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("update_disk")
 
     client = get_client()
     conn = client.get_connection()

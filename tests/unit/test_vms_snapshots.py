@@ -114,6 +114,7 @@ def test_create_vm_snapshot_success(monkeypatch: pytest.MonkeyPatch) -> None:
             description="Pre-patching snapshot",
             persist_memory=False,
             wait=False,
+            confirm=True,
         )
 
     assert isinstance(res, VmSnapshotResult)

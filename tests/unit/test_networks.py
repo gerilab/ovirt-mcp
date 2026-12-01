@@ -120,7 +120,13 @@ def test_add_vm_nic_invalid_interface(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with patch("ovirt_mcp.tools.networks.get_client", return_value=mock_client):
         with pytest.raises(OvirtValidationError) as exc_info:
-            add_vm_nic_tool("test-vm", name="nic2", profile="ovirtmgmt", interface="invalid_nic")
+            add_vm_nic_tool(
+                "test-vm",
+                name="nic2",
+                profile="ovirtmgmt",
+                interface="invalid_nic",
+                confirm=True,
+            )
         assert "Invalid NIC interface" in str(exc_info.value)
 
 
@@ -150,6 +156,7 @@ def test_add_vm_nic_success(monkeypatch: pytest.MonkeyPatch) -> None:
             interface="virtio",
             plugged=True,
             linked=True,
+            confirm=True,
         )
 
     assert isinstance(res, VmNicResult)
@@ -234,3 +241,36 @@ def test_list_vnic_profiles_success() -> None:
     assert res[0].id == "p-1"
     assert res[0].name == "ovirtmgmt"
     assert res[0].network_id == "net-1"
+
+
+def test_networks_safe_mode_and_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "ovirt_mcp.tools.guards.get_config",
+        lambda: OvirtConfig(mcp_read_only=False, mcp_safe_mode=True),
+    )
+    with pytest.raises(OvirtValidationError, match="safe mode is enabled"):
+        add_vm_nic_tool("test-vm", name="nic2", profile="ovirtmgmt", confirm=False)
+
+    mock_client, mock_vm_service, _ = _setup_mock_vm_and_networks()
+    mock_prof = MagicMock()
+    mock_prof.id = "prof-1"
+    mock_vm = MagicMock(id="vm-1")
+    mock_vm.name = "test-vm"
+    mock_client.find_resource_by_id_or_name.side_effect = [
+        mock_vm,
+        mock_prof,
+        mock_vm,
+    ]
+    mock_nic = MagicMock()
+    mock_nic.id = "nic-1"
+    mock_nic.name = "nic1"
+    mock_vm_service.nics_service().list.return_value = [mock_nic]
+
+    with patch("ovirt_mcp.tools.networks.get_client", return_value=mock_client):
+        r1 = add_vm_nic_tool("test-vm", name="nic2", profile="ovirtmgmt", dry_run=True)
+        assert r1.dry_run is True
+        mock_vm_service.nics_service().add.assert_not_called()
+
+        r2 = remove_vm_nic_tool("test-vm", nic_name_or_id="nic1", dry_run=True)
+        assert r2.dry_run is True
+        mock_vm_service.nics_service().nic_service.return_value.remove.assert_not_called()

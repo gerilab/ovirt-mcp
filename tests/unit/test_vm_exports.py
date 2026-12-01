@@ -216,3 +216,65 @@ def test_export_disk_success() -> None:
     assert res.success is True
     assert res.action == "export"
     ctx["disk_svc"].export.assert_called_once()
+
+
+def test_export_vm_dry_run() -> None:
+    ctx = _setup_mock_context()
+    ctx["client"].find_resource_by_id_or_name.side_effect = [ctx["vm"], ctx["sd"]]
+
+    with (
+        patch("ovirt_mcp.tools.guards.get_config", return_value=_safe_mode_config(True)),
+        patch("ovirt_mcp.tools.vm_exports.get_client", return_value=ctx["client"]),
+    ):
+        res = export_vm_tool("TestVM", storage_domain="ExportDomain", dry_run=True)
+
+    assert isinstance(res, VmExportResult)
+    assert res.success is True
+    assert res.dry_run is True
+    assert "[DRY RUN]" in res.message
+    ctx["vm_svc"].export.assert_not_called()
+
+
+def test_import_vm_dry_run() -> None:
+    ctx = _setup_mock_context()
+    mock_exp_vm = MagicMock(id="exp-vm-1")
+    mock_exp_vm.name = "AppVM"
+    ctx["sd_vms_svc"].list.return_value = [mock_exp_vm]
+    mock_target_vm_svc = MagicMock()
+    ctx["sd_vms_svc"].vm_service.return_value = mock_target_vm_svc
+
+    ctx["client"].find_resource_by_id_or_name.side_effect = [ctx["sd"], ctx["cluster"]]
+
+    with (
+        patch("ovirt_mcp.tools.guards.get_config", return_value=_safe_mode_config(True)),
+        patch("ovirt_mcp.tools.vm_exports.get_client", return_value=ctx["client"]),
+    ):
+        res = import_vm_tool(
+            storage_domain="ExportDomain",
+            vm_name_or_id="AppVM",
+            cluster="Cluster01",
+            dry_run=True,
+        )
+
+    assert isinstance(res, VmImportResult)
+    assert res.success is True
+    assert res.dry_run is True
+    assert "[DRY RUN]" in res.message
+    mock_target_vm_svc.import_.assert_not_called()
+
+
+def test_export_disk_dry_run() -> None:
+    ctx = _setup_mock_context()
+    ctx["client"].find_resource_by_id_or_name.side_effect = [ctx["disk"], ctx["sd"]]
+
+    with (
+        patch("ovirt_mcp.tools.guards.get_config", return_value=_safe_mode_config(True)),
+        patch("ovirt_mcp.tools.vm_exports.get_client", return_value=ctx["client"]),
+    ):
+        res = export_disk_tool("Disk01", storage_domain="ExportDomain", dry_run=True)
+
+    assert isinstance(res, DiskOperationResult)
+    assert res.success is True
+    assert res.dry_run is True
+    assert "[DRY RUN]" in res.message
+    ctx["disk_svc"].export.assert_not_called()

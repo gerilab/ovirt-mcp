@@ -1302,6 +1302,7 @@ def start_vm_tool(
     wait: bool = False,
     timeout_seconds: int = 60,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmLifecycleResult:
     """Start a virtual machine by name or UUID.
 
@@ -1322,11 +1323,15 @@ def start_vm_tool(
         wait: If True, waits synchronously until VM reaches 'up' (or 'paused') state.
         timeout_seconds: Maximum time to wait if wait=True.
         dry_run: If True, simulates the start operation and validates state without powering on.
+        confirm: Confirmation flag required in Safe Mode.
 
     Returns:
         VmLifecycleResult with operation status and state.
     """
-    require_mutation_allowed("start_vm")
+    if not dry_run:
+        require_destructive_confirmation(f"start VM '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("start_vm")
 
     client = get_client()
     conn = client.get_connection()
@@ -2211,6 +2216,8 @@ def create_vm_tool(
     nic_gateway: str | None = None,
     wait: bool = False,
     timeout_seconds: int = 120,
+    dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmCreateResult:
     """Create a new virtual machine in oVirt / OLVM.
 
@@ -2254,11 +2261,18 @@ def create_vm_tool(
         nic_gateway: Default gateway for static IP.
         wait: If True, waits synchronously until VM status is 'down' (fully provisioned/unlocked).
         timeout_seconds: Maximum time to wait if wait=True.
+        dry_run: If True, validates VM parameters and dependencies without creating the VM.
+        confirm: Confirmation flag required in Safe Mode.
 
     Returns:
         VmCreateResult with UUID, names, and initial status.
     """
-    require_mutation_allowed("create_vm")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"create VM '{name}' in cluster '{cluster}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("create_vm")
 
     client = get_client()
     conn = client.get_connection()
@@ -2325,6 +2339,26 @@ def create_vm_tool(
     }
     if init_spec is not None:
         vm_spec_kwargs["initialization"] = init_spec
+
+    if dry_run:
+        audit_log(
+            "create_vm",
+            name,
+            {"cluster": cluster_name, "template": template_name, "dry_run": True},
+            "SUCCESS",
+        )
+        return VmCreateResult(
+            success=True,
+            vm_id="00000000-0000-0000-0000-000000000000",
+            vm_name=name,
+            cluster_name=cluster_name,
+            template_name=template_name,
+            status="down",
+            memory_mb=memory_mb,
+            cpu_cores=cpu_cores * cpu_sockets,
+            dry_run=True,
+            message=f"[DRY RUN] Virtual machine '{name}' creation validated in cluster '{cluster_name}' using template '{template_name}'.",
+        )
 
     vm_spec = sdk_types.Vm(**vm_spec_kwargs)
 
@@ -2852,6 +2886,7 @@ def migrate_vm_tool(
     wait: bool = False,
     timeout_seconds: int = 120,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmMigrateResult:
     """Migrate a running virtual machine to another hypervisor host without downtime.
 
@@ -2862,11 +2897,15 @@ def migrate_vm_tool(
         wait: If True, blocks synchronously until migration is complete.
         timeout_seconds: Maximum time to wait if wait=True.
         dry_run: If True, verifies preconditions and simulates migration without moving the virtual machine.
+        confirm: Confirmation flag required in Safe Mode.
 
     Returns:
         VmMigrateResult with source/target hosts and outcome.
     """
-    require_mutation_allowed("migrate_vm")
+    if not dry_run:
+        require_destructive_confirmation(f"migrate VM '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("migrate_vm")
 
     client = get_client()
     conn = client.get_connection()
@@ -3038,17 +3077,29 @@ def migrate_vm_tool(
     )
 
 
-def pin_vm_tool(name_or_id: str, host: str) -> VmPinResult:
+def pin_vm_tool(
+    name_or_id: str,
+    host: str,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> VmPinResult:
     """Pin a virtual machine to run exclusively on a specific hypervisor host.
 
     Args:
         name_or_id: Display name or UUID of the virtual machine.
         host: Target physical host name or UUID to pin the VM to.
+        confirm: Confirmation flag required in Safe Mode.
+        dry_run: If True, validates host and VM preconditions without pinning.
 
     Returns:
         VmPinResult with pinned host and affinity state.
     """
-    require_mutation_allowed("pin_vm")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"pin VM '{name_or_id}' to host '{host}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("pin_vm")
 
     client = get_client()
     conn = client.get_connection()
@@ -3062,6 +3113,20 @@ def pin_vm_tool(name_or_id: str, host: str) -> VmPinResult:
     host_obj = client.find_resource_by_id_or_name(system_service.hosts_service(), host, "host")
     host_id = str(host_obj.id)
     host_name = str(host_obj.name)
+
+    if dry_run:
+        audit_log(
+            "pin_vm", vm_name, {"vm_id": vm_id, "host": host_name, "dry_run": True}, "SUCCESS"
+        )
+        return VmPinResult(
+            success=True,
+            vm_id=vm_id,
+            vm_name=vm_name,
+            affinity="pinned",
+            pinned_hosts=[host_name],
+            dry_run=True,
+            message=f"[DRY RUN] VM '{vm_name}' pinning to host '{host_name}' validated successfully.",
+        )
 
     update_spec = sdk_types.Vm(
         placement_policy=sdk_types.VmPlacementPolicy(
@@ -3088,20 +3153,30 @@ def pin_vm_tool(name_or_id: str, host: str) -> VmPinResult:
         vm_name=vm_name,
         affinity="pinned",
         pinned_hosts=[host_name],
+        dry_run=False,
         message=f"VM '{vm_name}' successfully pinned to host '{host_name}'.",
     )
 
 
-def unpin_vm_tool(name_or_id: str) -> VmPinResult:
+def unpin_vm_tool(
+    name_or_id: str,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> VmPinResult:
     """Unpin a virtual machine, restoring normal dynamic live migration across cluster hosts.
 
     Args:
         name_or_id: Display name or UUID of the virtual machine.
+        confirm: Confirmation flag required in Safe Mode.
+        dry_run: If True, validates preconditions without modifying placement policy.
 
     Returns:
         VmPinResult with 'migratable' affinity and empty pinned hosts.
     """
-    require_mutation_allowed("unpin_vm")
+    if not dry_run:
+        require_destructive_confirmation(f"unpin VM '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("unpin_vm")
 
     client = get_client()
     conn = client.get_connection()
@@ -3111,6 +3186,18 @@ def unpin_vm_tool(name_or_id: str) -> VmPinResult:
     vm_id = str(vm.id)
     vm_name = str(vm.name)
     vm_service = vms_service.vm_service(vm_id)
+
+    if dry_run:
+        audit_log("unpin_vm", vm_name, {"vm_id": vm_id, "dry_run": True}, "SUCCESS")
+        return VmPinResult(
+            success=True,
+            vm_id=vm_id,
+            vm_name=vm_name,
+            affinity="migratable",
+            pinned_hosts=[],
+            dry_run=True,
+            message=f"[DRY RUN] VM '{vm_name}' unpinning validated successfully.",
+        )
 
     update_spec = sdk_types.Vm(
         placement_policy=sdk_types.VmPlacementPolicy(
@@ -3135,6 +3222,7 @@ def unpin_vm_tool(name_or_id: str) -> VmPinResult:
         vm_name=vm_name,
         affinity="migratable",
         pinned_hosts=[],
+        dry_run=False,
         message=f"VM '{vm_name}' successfully unpinned; live migration is now permitted across cluster hosts.",
     )
 
@@ -3198,6 +3286,7 @@ def create_vm_snapshot_tool(
     wait: bool = False,
     timeout_seconds: int = 180,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmSnapshotResult:
     """Create a new point-in-time snapshot of a virtual machine.
 
@@ -3208,11 +3297,15 @@ def create_vm_snapshot_tool(
         wait: If True, blocks synchronously until snapshot creation completes and reaches 'ok' status.
         timeout_seconds: Maximum time to wait if wait=True.
         dry_run: If True, simulates snapshot creation without altering VM disks or memory.
+        confirm: Confirmation flag required in Safe Mode.
 
     Returns:
         VmSnapshotResult with snapshot ID and outcome.
     """
-    require_mutation_allowed("create_vm_snapshot")
+    if not dry_run:
+        require_destructive_confirmation(f"create snapshot on VM '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("create_vm_snapshot")
 
     client = get_client()
     conn = client.get_connection()
@@ -3481,6 +3574,7 @@ def preview_vm_snapshot_tool(
     confirm: bool = False,
     wait: bool = False,
     timeout_seconds: int = 180,
+    dry_run: bool = False,
 ) -> VmSnapshotResult:
     """Preview a snapshot of a virtual machine before committing or undoing.
 
@@ -3494,14 +3588,18 @@ def preview_vm_snapshot_tool(
         confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         wait: If True, blocks synchronously until snapshot reaches 'in_preview' status.
         timeout_seconds: Maximum time to wait if wait=True.
+        dry_run: If True, validates preconditions without previewing the snapshot.
 
     Returns:
         VmSnapshotResult with operation details.
     """
-    require_destructive_confirmation(
-        f"preview snapshot '{snapshot_id}' on VM '{name_or_id}' (restore_memory={restore_memory})",
-        confirmed=confirm,
-    )
+    if not dry_run:
+        require_destructive_confirmation(
+            f"preview snapshot '{snapshot_id}' on VM '{name_or_id}' (restore_memory={restore_memory})",
+            confirmed=confirm,
+        )
+    else:
+        require_mutation_allowed("preview_vm_snapshot")
 
     client = get_client()
     conn = client.get_connection()
@@ -3536,6 +3634,32 @@ def preview_vm_snapshot_tool(
             raise
         except Exception as snap_err:
             logger.debug("Transient error inspecting snapshot memory state: %s", snap_err)
+
+    if dry_run:
+        audit_log(
+            "preview_vm_snapshot",
+            vm_name,
+            {
+                "vm_id": vm_id,
+                "snapshot_id": snapshot_id,
+                "restore_memory": restore_memory,
+                "dry_run": True,
+            },
+            "SUCCESS",
+        )
+        return VmSnapshotResult(
+            success=True,
+            action="preview",
+            vm_id=vm_id,
+            vm_name=vm_name,
+            snapshot_id=snapshot_id,
+            restore_memory=restore_memory,
+            dry_run=True,
+            message=(
+                f"[DRY RUN] Snapshot '{snapshot_id}' preview validated on VM '{vm_name}' "
+                f"(restore_memory={restore_memory})."
+            ),
+        )
 
     start_attempt = time.time()
     while True:
@@ -3611,6 +3735,7 @@ def commit_vm_snapshot_tool(
     confirm: bool = False,
     wait: bool = False,
     timeout_seconds: int = 180,
+    dry_run: bool = False,
 ) -> VmSnapshotResult:
     """Commit the active snapshot preview, making it the permanent operational state of the VM.
 
@@ -3621,13 +3746,17 @@ def commit_vm_snapshot_tool(
         confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         wait: If True, blocks until the preview is fully committed.
         timeout_seconds: Maximum time to wait if wait=True.
+        dry_run: If True, validates preconditions without committing the snapshot.
 
     Returns:
         VmSnapshotResult with operation details.
     """
-    require_destructive_confirmation(
-        f"commit active snapshot preview on VM '{name_or_id}'", confirmed=confirm
-    )
+    if not dry_run:
+        require_destructive_confirmation(
+            f"commit active snapshot preview on VM '{name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("commit_vm_snapshot")
 
     client = get_client()
     conn = client.get_connection()
@@ -3636,6 +3765,17 @@ def commit_vm_snapshot_tool(
     vm_id = str(vm.id)
     vm_name = str(vm.name)
     vm_service = vms_service.vm_service(vm_id)
+
+    if dry_run:
+        audit_log("commit_vm_snapshot", vm_name, {"vm_id": vm_id, "dry_run": True}, "SUCCESS")
+        return VmSnapshotResult(
+            success=True,
+            action="commit",
+            vm_id=vm_id,
+            vm_name=vm_name,
+            dry_run=True,
+            message=f"[DRY RUN] Snapshot commit validated successfully for VM '{vm_name}'.",
+        )
 
     start_attempt = time.time()
     while True:
@@ -3698,6 +3838,7 @@ def undo_vm_snapshot_tool(
     confirm: bool = False,
     wait: bool = False,
     timeout_seconds: int = 180,
+    dry_run: bool = False,
 ) -> VmSnapshotResult:
     """Undo the active snapshot preview and restore the VM to its state before preview was initiated.
 
@@ -3709,13 +3850,17 @@ def undo_vm_snapshot_tool(
         confirm: Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).
         wait: If True, blocks until the preview is completely undone.
         timeout_seconds: Maximum time to wait if wait=True.
+        dry_run: If True, validates preconditions without undoing the preview.
 
     Returns:
         VmSnapshotResult with operation details.
     """
-    require_destructive_confirmation(
-        f"undo snapshot preview on VM '{name_or_id}'", confirmed=confirm
-    )
+    if not dry_run:
+        require_destructive_confirmation(
+            f"undo snapshot preview on VM '{name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("undo_vm_snapshot")
 
     client = get_client()
     conn = client.get_connection()
@@ -3724,6 +3869,17 @@ def undo_vm_snapshot_tool(
     vm_id = str(vm.id)
     vm_name = str(vm.name)
     vm_service = vms_service.vm_service(vm_id)
+
+    if dry_run:
+        audit_log("undo_vm_snapshot", vm_name, {"vm_id": vm_id, "dry_run": True}, "SUCCESS")
+        return VmSnapshotResult(
+            success=True,
+            action="undo",
+            vm_id=vm_id,
+            vm_name=vm_name,
+            dry_run=True,
+            message=f"[DRY RUN] Snapshot undo preview validated successfully for VM '{vm_name}'.",
+        )
 
     start_attempt = time.time()
     while True:
@@ -3919,6 +4075,7 @@ def clone_vm_tool(
     wait: bool = False,
     timeout_seconds: int = 120,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmCloneResult:
     """Clone an existing virtual machine to create a new independent VM.
 
@@ -3931,11 +4088,17 @@ def clone_vm_tool(
         wait: If True, waits synchronously until the cloned VM finishes provisioning and is down (unlocked).
         timeout_seconds: Maximum seconds to wait when wait=True (default 120s).
         dry_run: If True, simulates validation and compatibility without executing clone.
+        confirm: Confirmation flag required in Safe Mode.
 
     Returns:
         VmCloneResult with source and target VM IDs, names, and status.
     """
-    require_mutation_allowed("clone_vm")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"clone VM '{source_name_or_id}' to '{new_name}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("clone_vm")
 
     client = get_client()
     conn = client.get_connection()
@@ -4089,6 +4252,7 @@ def clone_vm_from_snapshot_tool(
     wait: bool = False,
     timeout_seconds: int = 180,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmCloneResult:
     """Create a new independent virtual machine from an existing snapshot.
 
@@ -4100,11 +4264,17 @@ def clone_vm_from_snapshot_tool(
         wait: If True, waits synchronously until the new VM finishes cloning and reaches 'down' status.
         timeout_seconds: Maximum seconds to wait when wait=True.
         dry_run: If True, validates parameters without cloning.
+        confirm: Confirmation flag required in Safe Mode.
 
     Returns:
         VmCloneResult with source and target VM IDs and names.
     """
-    require_mutation_allowed("clone_vm_from_snapshot")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"clone VM from snapshot '{snapshot_id}' to '{new_name}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("clone_vm_from_snapshot")
 
     client = get_client()
     conn = client.get_connection()
@@ -4304,6 +4474,7 @@ def add_vm_watchdog_tool(
     model: str = "i6300esb",
     action: str = "reset",
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmHardwareResult:
     """Add a virtual hardware watchdog device to a virtual machine.
 
@@ -4312,11 +4483,15 @@ def add_vm_watchdog_tool(
         model: Hardware watchdog model ('i6300esb' or 'diag288').
         action: Expiration action ('reset', 'poweroff', 'pause', 'dump', 'none').
         dry_run: If True, simulates without adding the watchdog.
+        confirm: Confirmation flag required in Safe Mode.
 
     Returns:
         VmHardwareResult with operation status.
     """
-    require_mutation_allowed("add_vm_watchdog")
+    if not dry_run:
+        require_destructive_confirmation(f"add watchdog to VM '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("add_vm_watchdog")
 
     m_lower = model.lower().strip()
     act_lower = action.lower().strip()
@@ -4529,6 +4704,7 @@ def attach_vm_host_device_tool(
     name_or_id: str,
     host_device_name: str,
     dry_run: bool = False,
+    confirm: bool = False,
 ) -> VmHardwareResult:
     """Attach a physical host device (PCI passthrough, SR-IOV vGPU) to a virtual machine.
 
@@ -4536,11 +4712,17 @@ def attach_vm_host_device_tool(
         name_or_id: Virtual machine name or UUID.
         host_device_name: System name of the host device (e.g. 'pci_0000_00_16_3').
         dry_run: If True, simulates without attaching the device.
+        confirm: Confirmation flag required in Safe Mode.
 
     Returns:
         VmHardwareResult with attachment status.
     """
-    require_mutation_allowed("attach_vm_host_device")
+    if not dry_run:
+        require_destructive_confirmation(
+            f"attach host device '{host_device_name}' to VM '{name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("attach_vm_host_device")
 
     client = get_client()
     conn = client.get_connection()

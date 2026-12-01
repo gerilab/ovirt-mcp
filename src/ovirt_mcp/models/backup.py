@@ -75,4 +75,7 @@ class BackupOperationResult(BaseModel):
     phase: str | None = Field(
         default=None, description="Current phase of the backup if applicable."
     )
+    dry_run: bool = Field(
+        default=False, description="Whether this was a dry-run simulation without execution"
+    )
     message: str = Field(description="Human-readable summary of the operation.")

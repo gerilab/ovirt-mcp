@@ -3,8 +3,9 @@
 from ovirt_mcp.config import OvirtConfig
 
 
-def test_config_defaults() -> None:
+def test_config_defaults(monkeypatch) -> None:
     """Test default values of OvirtConfig."""
+    monkeypatch.delenv("MCP_SAFE_MODE", raising=False)
     cfg = OvirtConfig(_env_file=None, ovirt_password="test_secret")  # type: ignore[arg-type,call-arg]
     assert cfg.ovirt_url == "https://localhost/ovirt-engine/api"
     assert cfg.ovirt_username == "admin@internal"

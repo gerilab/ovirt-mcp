@@ -31,6 +31,7 @@ class VmCdromResult(BaseModel):
         description="Whether media was updated on running VM (hot-plugged / hot-swapped)",
     )
     message: str = Field(description="Human-readable outcome description")
+    dry_run: bool = Field(default=False, description="Whether the operation was a dry run")
 
 
 class IsoFileInfo(BaseModel):

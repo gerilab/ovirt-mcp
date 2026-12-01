@@ -613,3 +613,73 @@ def test_delete_role_tool_success() -> None:
     assert res.action == "delete"
     assert res.role_name == "DevOpsOperator"
     mock_role_svc.remove.assert_called_once()
+
+
+def test_users_universal_safe_mode_and_dry_run() -> None:
+    """Verify confirm and dry_run across all mutating user/role/permission tools."""
+    mock_client = MagicMock()
+    mock_conn = MagicMock()
+    mock_sys = MagicMock()
+    mock_users_svc = MagicMock()
+    mock_roles_svc = MagicMock()
+    mock_perms_svc = MagicMock()
+
+    mock_client.get_connection.return_value = mock_conn
+    mock_conn.system_service.return_value = mock_sys
+    mock_sys.users_service.return_value = mock_users_svc
+    mock_sys.roles_service.return_value = mock_roles_svc
+    mock_sys.permissions_service.return_value = mock_perms_svc
+
+    mock_user = MagicMock(id="u-1", user_name="operator@internal")
+    mock_user.name = "operator@internal"
+    mock_role = MagicMock(id="r-user", administrative=False, mutable=True)
+    mock_role.name = "UserRole"
+
+    def _find(svc: MagicMock, ident: str, res_type: str) -> MagicMock:
+        return mock_user if res_type == "user" else mock_role
+
+    mock_client.find_resource_by_id_or_name.side_effect = _find
+
+    mock_perm = MagicMock()
+    mock_perm.role.name = "UserRole"
+    mock_perm.user.name = "operator@internal"
+    mock_perms_svc.permission_service.return_value.get.return_value = mock_perm
+
+    with (
+        patch("ovirt_mcp.tools.guards.get_config", return_value=_safe_mode_config(True)),
+        patch("ovirt_mcp.tools.users.get_client", return_value=mock_client),
+    ):
+        for call in (
+            lambda: add_user_tool("operator", "internal-authz", confirm=False),
+            lambda: delete_user_tool("operator@internal", confirm=False),
+            lambda: add_role_tool("Viewer", administrative=False, confirm=False),
+            lambda: delete_role_tool("Viewer", confirm=False),
+            lambda: add_permission_tool("operator@internal", "UserRole", confirm=False),
+            lambda: remove_permission_tool("perm-1", confirm=False),
+        ):
+            with pytest.raises(OvirtValidationError, match="safe mode is enabled"):
+                call()
+
+        r1 = add_user_tool("operator", "internal-authz", dry_run=True)
+        assert r1.dry_run is True
+        mock_users_svc.add.assert_not_called()
+
+        r2 = delete_user_tool("operator@internal", dry_run=True)
+        assert r2.dry_run is True
+        mock_users_svc.user_service.return_value.remove.assert_not_called()
+
+        r3 = add_role_tool("Viewer", administrative=False, dry_run=True)
+        assert r3.dry_run is True
+        mock_roles_svc.add.assert_not_called()
+
+        r4 = delete_role_tool("UserRole", dry_run=True)
+        assert r4.dry_run is True
+        mock_roles_svc.role_service.return_value.remove.assert_not_called()
+
+        r5 = add_permission_tool("operator@internal", "UserRole", dry_run=True)
+        assert r5.dry_run is True
+        mock_perms_svc.add.assert_not_called()
+
+        r6 = remove_permission_tool("perm-1", dry_run=True)
+        assert r6.dry_run is True
+        mock_perms_svc.permission_service.return_value.remove.assert_not_called()

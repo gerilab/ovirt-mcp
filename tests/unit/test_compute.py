@@ -79,7 +79,7 @@ def test_update_vm_no_params(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with patch("ovirt_mcp.tools.compute.get_client", return_value=mock_client):
         with pytest.raises(OvirtValidationError) as exc_info:
-            update_vm_tool("test-vm")
+            update_vm_tool("test-vm", confirm=True)
         assert "No resource parameters" in str(exc_info.value)
 
 
@@ -138,6 +138,28 @@ def test_update_vm_success(monkeypatch: pytest.MonkeyPatch) -> None:
     assert res.cpu_cores == 4
     assert res.ha_enabled is True
     mock_vm_service.update.assert_called_once()
+
+
+def test_update_vm_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "ovirt_mcp.tools.guards.get_config",
+        lambda: OvirtConfig(mcp_read_only=False, mcp_safe_mode=True),
+    )
+    mock_client, mock_vm_service, _ = _setup_mock_vm()
+
+    with patch("ovirt_mcp.tools.compute.get_client", return_value=mock_client):
+        res = update_vm_tool(
+            "test-vm",
+            memory_mb=4096,
+            cpu_cores=4,
+            dry_run=True,
+        )
+
+    assert isinstance(res, VmUpdateResult)
+    assert res.success is True
+    assert res.dry_run is True
+    assert "[DRY RUN]" in res.message
+    mock_vm_service.update.assert_not_called()
 
 
 def test_update_vm_extended_parameters(monkeypatch: pytest.MonkeyPatch) -> None:

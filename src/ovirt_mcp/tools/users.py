@@ -135,6 +135,8 @@ def add_user_tool(
     user_name: str,
     domain: str,
     principal: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> UserResult:
     """Import and register a user from an authorization provider / directory service into oVirt.
 
@@ -146,17 +148,33 @@ def add_user_tool(
         user_name: Username in the authorization directory (e.g. 'mcp-service' or 'mcp-user@internal-authz').
         domain: Authorization domain / realm name (e.g. 'internal-authz', 'internal', or corporate LDAP realm).
         principal: Optional User Principal Name (UPN) without realm for Active Directory compatibility.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate user registration without adding the user.
 
     Returns:
         UserResult with outcome details.
     """
-    require_mutation_allowed("add_user")
+    if not dry_run:
+        require_destructive_confirmation("ovirt_user_add", confirmed=confirm)
+    else:
+        require_mutation_allowed("add_user")
 
     clean_user = user_name.strip()
     clean_domain = domain.strip()
 
     # Normalize full username with domain if not already suffixed
     full_username = f"{clean_user}@{clean_domain}" if "@" not in clean_user else clean_user
+
+    if dry_run:
+        audit_log("add_user", full_username, {"domain": clean_domain, "dry_run": True}, "SUCCESS")
+        return UserResult(
+            success=True,
+            action="add",
+            user_id="dry-run-user-id",
+            user_name=full_username,
+            message=f"[DRY RUN] User '{full_username}' registration from domain '{clean_domain}' validated.",
+            dry_run=True,
+        )
 
     client = get_client()
     system_service = client.get_connection().system_service()
@@ -189,6 +207,7 @@ def add_user_tool(
 def delete_user_tool(
     name_or_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> UserResult:
     """De-register and remove a user account from the oVirt / OLVM engine.
 
@@ -199,11 +218,15 @@ def delete_user_tool(
     Args:
         name_or_id: Username or UUID of the user to remove.
         confirm: Confirmation flag required in safe mode.
+        dry_run: If True, validate user deletion without removing the account.
 
     Returns:
         UserResult with outcome details.
     """
-    require_destructive_confirmation(f"delete user account '{name_or_id}'", confirmed=confirm)
+    if not dry_run:
+        require_destructive_confirmation(f"delete user account '{name_or_id}'", confirmed=confirm)
+    else:
+        require_mutation_allowed("delete_user")
 
     client = get_client()
     system_service = client.get_connection().system_service()
@@ -219,6 +242,17 @@ def delete_user_tool(
             f"Safety Guard: Deleting root administrative account '{user_name}' is strictly prohibited "
             "to prevent permanent engine management lockout.",
             details={"user_id": user_id, "user_name": user_name},
+        )
+
+    if dry_run:
+        audit_log("delete_user", user_name, {"user_id": user_id, "dry_run": True}, "SUCCESS")
+        return UserResult(
+            success=True,
+            action="delete",
+            user_id=user_id,
+            user_name=user_name,
+            message=f"[DRY RUN] User '{user_name}' deletion from oVirt engine validated.",
+            dry_run=True,
         )
 
     try:
@@ -281,6 +315,7 @@ def add_role_tool(
     administrative: bool = False,
     permits: list[str] | None = None,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> RoleResult:
     """Create a new custom authorization role with granular operational permits.
 
@@ -293,7 +328,8 @@ def add_role_tool(
         description: Optional role description explaining its purpose.
         administrative: True for an administrative role, False for a regular user role.
         permits: Optional list of permit names to assign (e.g. ['create_vm', 'delete_vm', 'attach_disk']).
-        confirm: Confirmation flag required in safe mode if administrative=True.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate role creation without creating it.
 
     Returns:
         RoleResult with outcome details.
@@ -302,12 +338,29 @@ def add_role_tool(
     if not clean_name:
         raise OvirtValidationError("Role name cannot be empty.")
 
-    if administrative:
-        require_destructive_confirmation(
-            f"create administrative role '{clean_name}'", confirmed=confirm
+    if not dry_run:
+        action_desc = (
+            f"create administrative role '{clean_name}'" if administrative else "ovirt_role_add"
         )
+        require_destructive_confirmation(action_desc, confirmed=confirm)
     else:
         require_mutation_allowed("add_role")
+
+    if dry_run:
+        audit_log(
+            "add_role",
+            clean_name,
+            {"administrative": administrative, "dry_run": True},
+            "SUCCESS",
+        )
+        return RoleResult(
+            success=True,
+            action="add",
+            role_id="dry-run-role-id",
+            role_name=clean_name,
+            message=f"[DRY RUN] Authorization role '{clean_name}' creation validated.",
+            dry_run=True,
+        )
 
     client = get_client()
     system_service = client.get_connection().system_service()
@@ -358,6 +411,7 @@ def add_role_tool(
 def delete_role_tool(
     name_or_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> RoleResult:
     """Delete a custom authorization role from oVirt / OLVM.
 
@@ -368,11 +422,17 @@ def delete_role_tool(
     Args:
         name_or_id: Role name or UUID to delete.
         confirm: Confirmation flag required in safe mode.
+        dry_run: If True, validate role deletion without deleting it.
 
     Returns:
         RoleResult with outcome details.
     """
-    require_destructive_confirmation(f"delete authorization role '{name_or_id}'", confirmed=confirm)
+    if not dry_run:
+        require_destructive_confirmation(
+            f"delete authorization role '{name_or_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("delete_role")
 
     client = get_client()
     system_service = client.get_connection().system_service()
@@ -387,6 +447,17 @@ def delete_role_tool(
         raise OvirtValidationError(
             f"Safety Guard: Role '{role_name}' is a built-in immutable system role and cannot be deleted.",
             details={"role_id": role_id, "role_name": role_name},
+        )
+
+    if dry_run:
+        audit_log("delete_role", role_name, {"role_id": role_id, "dry_run": True}, "SUCCESS")
+        return RoleResult(
+            success=True,
+            action="delete",
+            role_id=role_id,
+            role_name=role_name,
+            message=f"[DRY RUN] Authorization role '{role_name}' deletion validated.",
+            dry_run=True,
         )
 
     try:
@@ -522,12 +593,12 @@ def add_permission_tool(
     target_type: str = "system",
     target_name_or_id: str | None = None,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> PermissionResult:
     """Grant an authorization role to a user on a target entity or system-wide.
 
     Enterprise Safety Matrix:
-      1. Role Grant Gate: Granting high-privilege administrative roles ('SuperUser', 'DataCenterAdmin',
-         'ClusterAdmin') modifies enterprise security posture and strictly requires confirm=True in Safe Mode.
+      1. Safe-Mode Gate: Granting permissions modifies authorization posture and requires confirm=True when MCP_SAFE_MODE=true.
       2. Entity Resolution: Verifies target entity existence upfront (Data Center, Cluster, VM, Storage Domain).
 
     Args:
@@ -535,7 +606,8 @@ def add_permission_tool(
         role_name_or_id: Name or UUID of the role to assign (e.g. 'UserRole', 'PowerUserRole', 'SuperUser').
         target_type: Target entity type: 'system', 'data_center', 'cluster', 'vm', or 'storage_domain'.
         target_name_or_id: Display name or UUID of target entity (None when target_type='system').
-        confirm: Confirmation flag required in safe mode when granting administrative roles.
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate permission grant without creating the permission.
 
     Returns:
         PermissionResult with outcome details.
@@ -567,11 +639,13 @@ def add_permission_tool(
     )
 
     # ── Enterprise Safe Mode Gate ──────────────────────────────────────────────
-    if is_admin_role:
-        require_destructive_confirmation(
-            f"grant high-privilege administrative role '{role_name}' to user '{user_name}'",
-            confirmed=confirm,
+    if not dry_run:
+        action_desc = (
+            f"grant high-privilege administrative role '{role_name}' to user '{user_name}'"
+            if is_admin_role
+            else f"grant role '{role_name}' to user '{user_name}'"
         )
+        require_destructive_confirmation(action_desc, confirmed=confirm)
     else:
         require_mutation_allowed("add_permission")
 
@@ -615,6 +689,30 @@ def add_permission_tool(
         )
         target_kwargs["storage_domain"] = sdk_types.StorageDomain(id=sd.id)
         resolved_target_name = str(sd.name)
+
+    if dry_run:
+        target_desc = (
+            f" on {clean_target_type} '{resolved_target_name}'"
+            if resolved_target_name
+            else " system-wide"
+        )
+        audit_log(
+            "add_permission",
+            user_name,
+            {"role": role_name, "target_type": clean_target_type, "dry_run": True},
+            "SUCCESS",
+        )
+        return PermissionResult(
+            success=True,
+            action="add",
+            permission_id="dry-run-permission-id",
+            user_name=user_name,
+            role_name=role_name,
+            target_type=clean_target_type,
+            target_name=resolved_target_name,
+            message=f"[DRY RUN] Role '{role_name}' grant to user '{user_name}'{target_desc} validated.",
+            dry_run=True,
+        )
 
     perm_spec = sdk_types.Permission(
         user=sdk_types.User(id=user_id),
@@ -664,6 +762,7 @@ def add_permission_tool(
 def remove_permission_tool(
     permission_id: str,
     confirm: bool = False,
+    dry_run: bool = False,
 ) -> PermissionResult:
     """Revoke and delete an authorization permission grant from oVirt / OLVM.
 
@@ -672,14 +771,18 @@ def remove_permission_tool(
     Args:
         permission_id: UUID of the permission grant to revoke.
         confirm: Confirmation flag required in safe mode.
+        dry_run: If True, validate permission revocation without deleting it.
 
     Returns:
         PermissionResult with outcome details.
     """
     clean_perm_id = permission_id.strip()
-    require_destructive_confirmation(
-        f"revoke permission grant '{clean_perm_id}'", confirmed=confirm
-    )
+    if not dry_run:
+        require_destructive_confirmation(
+            f"revoke permission grant '{clean_perm_id}'", confirmed=confirm
+        )
+    else:
+        require_mutation_allowed("remove_permission")
 
     client = get_client()
     system_service = client.get_connection().system_service()
@@ -693,6 +796,28 @@ def remove_permission_tool(
     except Exception:
         role_name = "UnknownRole"
         user_name = "UnknownUser"
+
+    if dry_run:
+        audit_log(
+            "remove_permission",
+            clean_perm_id,
+            {"user": user_name, "role": role_name, "dry_run": True},
+            "SUCCESS",
+        )
+        return PermissionResult(
+            success=True,
+            action="remove",
+            permission_id=clean_perm_id,
+            user_name=user_name,
+            role_name=role_name,
+            target_type="unknown",
+            target_name=None,
+            message=(
+                f"[DRY RUN] Permission grant '{clean_perm_id}' (role: '{role_name}', user: '{user_name}') "
+                "revocation validated."
+            ),
+            dry_run=True,
+        )
 
     try:
         perms_service.permission_service(clean_perm_id).remove()

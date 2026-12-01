@@ -43,6 +43,7 @@ class UserResult(BaseModel):
     user_id: str | None = Field(default=None, description="UUID of the affected user")
     user_name: str = Field(description="Username of the affected user")
     message: str = Field(description="Human-readable outcome description")
+    dry_run: bool = Field(default=False, description="Whether the operation was a dry run")
 
 
 class RoleSummary(BaseModel):
@@ -67,6 +68,7 @@ class RoleResult(BaseModel):
     role_id: str | None = Field(default=None, description="UUID of the affected role")
     role_name: str = Field(description="Name of the affected role")
     message: str = Field(description="Human-readable outcome description")
+    dry_run: bool = Field(default=False, description="Whether the operation was a dry run")
 
 
 class PermissionSummary(BaseModel):
@@ -103,3 +105,4 @@ class PermissionResult(BaseModel):
     )
     target_name: str | None = Field(default=None, description="Name of the target entity")
     message: str = Field(description="Human-readable outcome description")
+    dry_run: bool = Field(default=False, description="Whether the operation was a dry run")

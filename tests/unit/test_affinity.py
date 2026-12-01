@@ -23,6 +23,7 @@ from ovirt_mcp.tools.affinity import (
     ovirt_cluster_affinity_group_create,
     ovirt_cluster_affinity_group_delete,
     ovirt_cluster_affinity_group_list,
+    ovirt_cluster_affinity_group_update,
     ovirt_host_label_assign,
     ovirt_host_label_list,
     ovirt_host_label_unassign,
@@ -562,3 +563,113 @@ def test_read_only_mode_blocks_affinity_mutations(mock_client: tuple[MagicMock, 
 
         with pytest.raises(OvirtPermissionError, match="read-only mode"):
             ovirt_cluster_affinity_group_create("c-1", "ag-test")
+
+
+def test_affinity_safe_mode_guards(mock_client: tuple[MagicMock, MagicMock]) -> None:
+    client, _ = mock_client
+    with (
+        patch("ovirt_mcp.tools.affinity.get_client", return_value=client),
+        patch(
+            "ovirt_mcp.tools.guards.get_config",
+            return_value=OvirtConfig(mcp_safe_mode=True),
+        ),
+    ):
+        for call in (
+            lambda: ovirt_affinity_label_create("test-lbl", confirm=False),
+            lambda: ovirt_host_label_assign("host-1", "test-lbl", confirm=False),
+            lambda: ovirt_host_label_unassign("host-1", "test-lbl", confirm=False),
+            lambda: ovirt_vm_label_assign("vm-1", "test-lbl", confirm=False),
+            lambda: ovirt_vm_label_unassign("vm-1", "test-lbl", confirm=False),
+            lambda: ovirt_cluster_affinity_group_create("c-1", "ag-test", confirm=False),
+            lambda: ovirt_cluster_affinity_group_update(
+                "c-1", "ag-test", description="x", confirm=False
+            ),
+        ):
+            with pytest.raises(OvirtValidationError, match="safe mode is enabled"):
+                call()
+
+
+def test_affinity_dry_run_modes(mock_client: tuple[MagicMock, MagicMock]) -> None:
+    client, sys_svc = mock_client
+    labels_svc = sys_svc.affinity_labels_service.return_value
+    labels_svc.list.return_value = []
+
+    with (
+        patch("ovirt_mcp.tools.affinity.get_client", return_value=client),
+        patch(
+            "ovirt_mcp.tools.guards.get_config",
+            return_value=OvirtConfig(mcp_safe_mode=True),
+        ),
+    ):
+        # 1. Create label dry_run
+        res1 = ovirt_affinity_label_create("test-lbl", dry_run=True)
+        assert res1.success is True
+        assert res1.dry_run is True
+        assert "[DRY RUN]" in res1.message
+        labels_svc.add.assert_not_called()
+
+        # 2. Delete label dry_run
+        mock_lbl = MagicMock(id="lbl-1")
+        mock_lbl.name = "test-lbl"
+        labels_svc.list.return_value = [mock_lbl]
+        lbl_svc = labels_svc.label_service.return_value
+        lbl_svc.hosts_service.return_value.list.return_value = []
+        lbl_svc.vms_service.return_value.list.return_value = []
+        res2 = ovirt_affinity_label_delete("test-lbl", dry_run=True)
+        assert res2.success is True
+        assert res2.dry_run is True
+        lbl_svc.remove.assert_not_called()
+
+        # 3. Assign / Unassign Host label dry_run
+        mock_host = MagicMock(id="h-1")
+        mock_host.name = "host-1"
+        client.find_resource_by_id_or_name.return_value = mock_host
+        h_lbls = sys_svc.hosts_service.return_value.host_service.return_value.affinity_labels_service.return_value
+        h_lbls.list.return_value = []
+        res3 = ovirt_host_label_assign("host-1", "test-lbl", dry_run=True)
+        assert res3.dry_run is True
+        h_lbls.add.assert_not_called()
+
+        h_lbls.list.return_value = [mock_lbl]
+        res4 = ovirt_host_label_unassign("host-1", "test-lbl", dry_run=True)
+        assert res4.dry_run is True
+        h_lbls.label_service.return_value.remove.assert_not_called()
+
+        # 4. Assign / Unassign VM label dry_run
+        mock_vm = MagicMock(id="v-1")
+        mock_vm.name = "vm-1"
+        client.find_resource_by_id_or_name.return_value = mock_vm
+        v_lbls = sys_svc.vms_service.return_value.vm_service.return_value.affinity_labels_service.return_value
+        v_lbls.list.return_value = []
+        res5 = ovirt_vm_label_assign("vm-1", "test-lbl", dry_run=True)
+        assert res5.dry_run is True
+        v_lbls.add.assert_not_called()
+
+        v_lbls.list.return_value = [mock_lbl]
+        res6 = ovirt_vm_label_unassign("vm-1", "test-lbl", dry_run=True)
+        assert res6.dry_run is True
+        v_lbls.label_service.return_value.remove.assert_not_called()
+
+        # 5. Affinity group create / update / delete dry_run
+        mock_cluster = MagicMock(id="c-1")
+        mock_cluster.name = "DefaultCluster"
+        client.find_resource_by_id_or_name.return_value = mock_cluster
+        ag_svc = sys_svc.clusters_service.return_value.cluster_service.return_value.affinity_groups_service.return_value
+        ag_svc.list.return_value = []
+        res7 = ovirt_cluster_affinity_group_create("DefaultCluster", "ag-new", dry_run=True)
+        assert res7.dry_run is True
+        ag_svc.add.assert_not_called()
+
+        mock_ag = MagicMock(id="ag-1")
+        mock_ag.name = "ag-existing"
+        ag_svc.list.return_value = [mock_ag]
+        ag_svc.group_service.return_value.get.return_value = mock_ag
+        res8 = ovirt_cluster_affinity_group_update(
+            "DefaultCluster", "ag-existing", description="upd", dry_run=True
+        )
+        assert res8.dry_run is True
+        ag_svc.group_service.return_value.update.assert_not_called()
+
+        res9 = ovirt_cluster_affinity_group_delete("DefaultCluster", "ag-existing", dry_run=True)
+        assert res9.dry_run is True
+        ag_svc.group_service.return_value.remove.assert_not_called()

@@ -356,6 +356,7 @@ def test_update_host_power_management_success(
             enabled=True,
             automatic_pm_enabled=True,
             kdump_detection=True,
+            confirm=True,
             dry_run=False,
         )
         assert result.success is True
@@ -429,6 +430,7 @@ def test_create_host_fence_agent_success(monkeypatch: pytest.MonkeyPatch) -> Non
             order=1,
             port=623,
             options="lanplus=1",
+            confirm=True,
             dry_run=False,
         )
         assert result.success is True

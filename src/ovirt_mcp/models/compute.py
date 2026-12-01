@@ -17,6 +17,9 @@ class VmUpdateResult(BaseModel):
     comment: str | None = Field(default=None, description="Updated comment")
     delete_protected: bool | None = Field(default=None, description="Updated delete protection")
     cluster: str | None = Field(default=None, description="Updated cluster assignment")
+    dry_run: bool = Field(
+        default=False, description="Whether this was a dry-run simulation without execution"
+    )
     message: str = Field(description="Human-readable outcome description")
 
 
@@ -61,6 +64,9 @@ class VmExportResult(BaseModel):
     vm_name: str = Field(description="Name of the exported virtual machine")
     export_target: str = Field(description="Export storage domain name or target path")
     format: str = Field(description="Export format ('export_domain' or 'ova')")
+    dry_run: bool = Field(
+        default=False, description="Whether this was a dry-run simulation without execution"
+    )
     message: str = Field(description="Human-readable outcome description")
 
 
@@ -72,4 +78,7 @@ class VmImportResult(BaseModel):
     vm_name: str = Field(description="Name of the imported virtual machine")
     cluster_name: str = Field(description="Target cluster")
     storage_domain_name: str = Field(description="Target storage domain")
+    dry_run: bool = Field(
+        default=False, description="Whether this was a dry-run simulation without execution"
+    )
     message: str = Field(description="Human-readable outcome description")
