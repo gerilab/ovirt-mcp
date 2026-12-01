@@ -492,3 +492,17 @@ class HostPowerManagementResult(BaseModel):
         default=False, description="Whether this action was simulated in dry_run mode."
     )
     message: str = Field(description="Human-readable outcome description.")
+
+
+class HostStorageConnectionInfo(BaseModel):
+    """Storage domain or SAN/block connection visible to a hypervisor host."""
+
+    id: str = Field(description="UUID of the host storage object.")
+    name: str = Field(description="Display name of the storage resource (empty for raw LUN/SAN).")
+    type: str | None = Field(
+        default=None, description="Storage type (e.g. 'nfs', 'iscsi', 'fcp', 'localfs')."
+    )
+    address: str | None = Field(
+        default=None, description="Optional storage server hostname or IP address."
+    )
+    target: str | None = Field(default=None, description="Optional iSCSI IQN target name.")

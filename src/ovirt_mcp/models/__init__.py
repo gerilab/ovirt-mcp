@@ -65,6 +65,7 @@ from .host import (
     HostPowerManagement,
     HostPowerManagementResult,
     HostStats,
+    HostStorageConnectionInfo,
     HostSummary,
     HostUpgradeCheckResult,
     HostUpgradeResult,
@@ -112,6 +113,7 @@ from .storage import (
     StorageDomainTopDiskIo,
     StorageLogicalUnit,
 )
+from .system import SystemStatus
 from .tag import (
     TagAssignmentResult,
     TagResult,
@@ -213,6 +215,7 @@ __all__ = [
     "HostPowerManagement",
     "HostPowerManagementResult",
     "HostStats",
+    "HostStorageConnectionInfo",
     "HostSummary",
     "HostUpgradeCheckResult",
     "HostUpgradeResult",
@@ -242,6 +245,7 @@ __all__ = [
     "StorageDomainTopDiskIo",
     "StorageLogicalUnit",
     "SystemEvent",
+    "SystemStatus",
     "TagAssignmentResult",
     "TagResult",
     "TagSummary",

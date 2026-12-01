@@ -803,6 +803,8 @@ def update_cluster_tool(
         skip_fencing_if_connectivity_broken: Skip fencing if connectivity is broken.
         skip_fencing_if_sd_active: Skip fencing if storage domain is active.
         firewall_type: Host firewall manager type ('firewalld', 'iptables').
+        confirm: Confirmation flag required when MCP_SAFE_MODE is enabled.
+        dry_run: If True, validate parameters and preview update without applying changes.
 
     Returns:
         Updated ClusterDetail object.

@@ -1,6 +1,9 @@
 """Connection management and helper functions for oVirt and OLVM SDK."""
 
 import logging
+import os
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -22,16 +25,19 @@ logger = logging.getLogger(__name__)
 
 
 class OvirtClient:
-    """Manages the connection lifecycle to oVirt / OLVM Engine."""
+    """Manages thread-safe connection lifecycles to oVirt / OLVM Engine."""
 
     def __init__(self, config: OvirtConfig | None = None) -> None:
         self.config = config or get_config()
+        self._lock = threading.RLock()
+        self._thread_local = threading.local()
+        self._connections: list[sdk.Connection] = []
         self._connection: sdk.Connection | None = None
 
     @property
     def is_connected(self) -> bool:
         """Check if an active connection instance exists."""
-        return self._connection is not None
+        return bool(self._connections or self._connection is not None)
 
     def _resolve_ca_certificate(self) -> str | None:
         """Resolve or automatically download the CA certificate for TLS verification."""
@@ -51,46 +57,73 @@ class OvirtClient:
     def download_ca_cert(self) -> Path | None:
         """Download the engine CA certificate from standard oVirt/OLVM PKI service endpoint."""
         parsed = urlparse(self.config.ovirt_url)
-        pki_url = f"{parsed.scheme}://{parsed.netloc}/ovirt-engine/services/pki-resource?resource=ca-certificate&format=X509-PEM-CA"
+        if not parsed.hostname:
+            return None
 
         cache_dir = Path.home() / ".config" / "ovirt-mcp" / "certs"
-        cache_dir.mkdir(parents=True, exist_ok=True)
         cert_path = cache_dir / f"{parsed.hostname}_ca.pem"
 
-        if cert_path.exists():
-            logger.debug("Using cached CA certificate from %s", cert_path)
-            return cert_path
+        with self._lock:
+            if cert_path.exists():
+                logger.debug("Using cached CA certificate from %s", cert_path)
+                return cert_path
 
-        try:
-            logger.info("Attempting to download engine CA certificate from %s", pki_url)
-            # Use verify=False only for initial CA cert retrieval if explicitly needed
-            with httpx.Client(verify=False, timeout=10.0) as client:
-                resp = client.get(pki_url)
-                if resp.status_code == 200 and "-----BEGIN CERTIFICATE-----" in resp.text:
-                    cert_path.write_text(resp.text, encoding="utf-8")
-                    logger.info("CA certificate successfully cached at %s", cert_path)
-                    return cert_path
-                logger.warning(
-                    "Failed to fetch CA certificate from %s: HTTP %s",
-                    pki_url,
-                    resp.status_code,
-                )
-        except Exception as exc:
-            logger.warning("Error downloading CA certificate from %s: %s", pki_url, exc)
+            pki_url = (
+                f"{parsed.scheme}://{parsed.netloc}"
+                "/ovirt-engine/services/pki-resource?resource=ca-certificate&format=X509-PEM-CA"
+            )
+            cache_dir.mkdir(parents=True, exist_ok=True)
+
+            try:
+                logger.info("Attempting to download engine CA certificate from %s", pki_url)
+                # Bootstrap fetch over HTTPS before trust anchor is cached locally
+                with httpx.Client(verify=False, timeout=10.0) as client:
+                    resp = client.get(pki_url)
+                    if (
+                        resp.status_code == 200
+                        and "-----BEGIN CERTIFICATE-----" in resp.text
+                        and "-----END CERTIFICATE-----" in resp.text
+                    ):
+                        fd, tmp_name = tempfile.mkstemp(
+                            dir=str(cache_dir), prefix=f".{parsed.hostname}_ca_", suffix=".tmp"
+                        )
+                        try:
+                            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                                tmp_file.write(resp.text)
+                            os.replace(tmp_name, cert_path)
+                        except Exception:
+                            if os.path.exists(tmp_name):
+                                os.unlink(tmp_name)
+                            raise
+                        logger.info("CA certificate successfully cached at %s", cert_path)
+                        return cert_path
+                    logger.warning(
+                        "Failed to fetch CA certificate from %s: HTTP %s",
+                        pki_url,
+                        resp.status_code,
+                    )
+            except Exception as exc:
+                logger.warning("Error downloading CA certificate from %s: %s", pki_url, exc)
 
         return None
 
     def get_connection(self) -> sdk.Connection:
-        """Return the active SDK connection or create a new one with automatic retry.
+        """Return a thread-isolated SDK connection or create one with automatic retry.
 
-        If the engine is restarting or temporarily unreachable, retries with exponential backoff
-        up to `ovirt_max_retries` (default: 3 attempts).
+        Each worker thread receives its own dedicated ovirtsdk4.Connection (libcurl handle)
+        to guarantee thread safety under concurrent MCP tool calls.
         """
-        if self._connection is not None:
+        thread_conn: sdk.Connection | None = getattr(self._thread_local, "connection", None)
+        if thread_conn is not None:
+            return thread_conn
+
+        if self._connection is not None and not self._connections:
             return self._connection
 
         ca_file = self._resolve_ca_certificate()
-        insecure = self.config.ovirt_insecure or (ca_file is None)
+        # Fail closed: never silently downgrade to insecure=True when TLS verification is enabled.
+        # When ca_file is None and insecure is False, libcurl validates against the OS CA bundle.
+        insecure = self.config.ovirt_insecure
         max_retries = max(1, self.config.ovirt_max_retries)
         last_exc: Exception | None = None
 
@@ -102,7 +135,7 @@ class OvirtClient:
                     attempt,
                     max_retries,
                     insecure,
-                    ca_file,
+                    ca_file or "system-ca-bundle",
                 )
                 conn = sdk.Connection(
                     url=self.config.sanitized_url(),
@@ -112,8 +145,12 @@ class OvirtClient:
                     insecure=insecure,
                     timeout=self.config.ovirt_timeout,
                 )
-                self._connection = conn
-                return self._connection
+                with self._lock:
+                    self._thread_local.connection = conn
+                    self._connections.append(conn)
+                    if self._connection is None:
+                        self._connection = conn
+                return conn
             except sdk.AuthError as exc:
                 logger.error(
                     "Authentication failed for user %s: %s", self.config.ovirt_username, exc
@@ -180,11 +217,27 @@ class OvirtClient:
                     backoff,
                 )
                 time.sleep(backoff)
-                # Invalidate stale connection so next attempt reconnects cleanly
-                self.close()
+                # Invalidate only this thread's stale connection so sibling workers are unaffected
+                self._close_current_thread_connection()
 
         if last_exc:
             raise last_exc
+
+    def _close_current_thread_connection(self) -> None:
+        """Close and clear only the calling thread's cached SDK connection."""
+        conn: sdk.Connection | None = getattr(self._thread_local, "connection", None)
+        if conn is not None:
+            with self._lock:
+                if conn in self._connections:
+                    self._connections.remove(conn)
+                if self._connection is conn:
+                    self._connection = self._connections[0] if self._connections else None
+            try:
+                conn.close()
+            except Exception as exc:
+                logger.debug("Error while closing thread oVirt connection: %s", exc)
+            finally:
+                self._thread_local.connection = None
 
     def test_connection(self) -> dict[str, Any]:
         """Test the connection and return engine system information."""
@@ -215,14 +268,20 @@ class OvirtClient:
             raise OvirtConnectionError(f"Health check failed: {exc}") from exc
 
     def close(self) -> None:
-        """Close the active connection."""
-        if self._connection is not None:
+        """Close all tracked active SDK connections safely."""
+        with self._lock:
+            to_close = list(self._connections)
+            if self._connection is not None and self._connection not in to_close:
+                to_close.append(self._connection)
+            self._connections.clear()
+            self._connection = None
+            self._thread_local.connection = None
+
+        for conn in to_close:
             try:
-                self._connection.close()
+                conn.close()
             except Exception as exc:
                 logger.debug("Error while closing oVirt connection: %s", exc)
-            finally:
-                self._connection = None
 
     def find_resource_by_id_or_name(
         self,

@@ -85,6 +85,18 @@ class OvirtConfig(BaseSettings):
         le=65535,
         description="Listening TCP port when running with network transport ('sse' or 'streamable-http')",
     )
+    mcp_auth_token: SecretStr | None = Field(
+        default=None,
+        description="Optional static Bearer token required for SSE / streamable-http network transports (MCP_AUTH_TOKEN)",
+    )
+    mcp_tool_profile: str = Field(
+        default="full",
+        description="Tool registration profile: 'full' (all 197 tools), 'read-only' (65 query tools), or 'core' (essential operational tools)",
+    )
+    mcp_tool_groups: str | None = Field(
+        default=None,
+        description="Optional comma-separated resource groups to expose (e.g. 'vm,host,cluster,storage,disk,network')",
+    )
 
     def sanitized_url(self) -> str:
         """Return the URL stripped of trailing slash."""

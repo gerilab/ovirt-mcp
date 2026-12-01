@@ -1,9 +1,11 @@
 """Unit tests for OvirtConfig."""
 
+import pytest
+
 from ovirt_mcp.config import OvirtConfig
 
 
-def test_config_defaults(monkeypatch) -> None:
+def test_config_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test default values of OvirtConfig."""
     monkeypatch.delenv("MCP_SAFE_MODE", raising=False)
     cfg = OvirtConfig(_env_file=None, ovirt_password="test_secret")  # type: ignore[arg-type,call-arg]

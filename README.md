@@ -237,6 +237,21 @@ If you prefer keeping your entire setup inside your AI client configuration with
 | `MCP_SAFE_MODE` | bool | `true` | When `true`, all 132 state-mutating tools require `confirm=True` (or `dry_run=True` for simulation). |
 | `MCP_READ_ONLY` | bool | `false` | When `true`, all state-modifying actions are strictly prohibited. |
 | `MCP_COMPACT_MODE`| bool | `false` | Default format for `ovirt_vm_get`: `true` for small LLMs, `false` for deep analysis. |
+| `MCP_TOOL_PROFILE`| string | `full` | Tool registration profile: `full` (197 tools), `read-only` (65 query tools), or `core` (55 essential tools). |
+| `MCP_TOOL_GROUPS` | string | `None` | Optional comma-separated resource groups to expose (e.g. `vm,host,cluster,storage`). |
+| `MCP_AUTH_TOKEN` | secret | `None` | Optional Bearer token required on `sse` / `streamable-http` HTTP endpoints when set. |
+
+### Command-Line Interface (CLI)
+
+```bash
+ovirt-mcp --help                       # Show full CLI usage, flags, and environment variables
+ovirt-mcp --version                    # Print package version
+ovirt-mcp --check                      # Pre-flight engine connectivity and TLS verification
+ovirt-mcp --list-tools                 # List exposed tools for the active profile/groups
+ovirt-mcp --profile core               # Start with 55 essential tools (context-optimized)
+ovirt-mcp --profile read-only          # Start exposing only 65 read-only inspection tools
+ovirt-mcp --transport sse --port 8000  # Run over HTTP/SSE network transport
+```
 
 ---
 
@@ -570,6 +585,7 @@ OVIRT_PASSWORD=YourSecurePasswordHere
 OVIRT_INSECURE=true
 MCP_TRANSPORT=sse
 MCP_PORT=8000
+MCP_AUTH_TOKEN=replace-with-strong-random-token
 ```
 
 Start the daemon in background:

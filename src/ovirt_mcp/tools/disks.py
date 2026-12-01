@@ -18,6 +18,7 @@ from ovirt_mcp.models.disk import (
     VmDiskAttachmentInfo,
     VmDiskAttachmentResult,
 )
+from ovirt_mcp.tool_metadata import poll_until
 from ovirt_mcp.tools.guards import (
     audit_log,
     require_destructive_confirmation,
@@ -28,6 +29,43 @@ from ovirt_mcp.tools.guards import (
 )
 
 logger = logging.getLogger("ovirt_mcp.tools.disks")
+
+
+def _wait_for_disk_ok(
+    disk_svc: Any,
+    disk_id: str,
+    disk_name: str,
+    timeout: float,
+    operation_label: str,
+    error_prefix: str,
+) -> None:
+    """Wait until a disk leaves transitional locks and reaches 'ok', or fail fast on 'illegal'."""
+    last_status = "locked"
+
+    def _check(_elapsed: float) -> bool | None:
+        nonlocal last_status
+        updated_disk = disk_svc.get()
+        status = str(getattr(updated_disk, "status", "ok")).lower()
+        last_status = status
+        if status == "ok":
+            return True
+        if status == "illegal":
+            raise OvirtMCPError(
+                f"{error_prefix} failed for disk '{disk_name}'. Status became 'illegal'.",
+                details={"disk_id": disk_id, "status": status},
+            )
+        return None
+
+    poll_until(
+        timeout,
+        3,
+        _check,
+        lambda: f"Waiting for disk '{disk_name}' {operation_label} (status: {last_status})",
+        f"Disk '{disk_name}' {operation_label} completed.",
+        initial_delay_seconds=2,
+        logger_instance=logger,
+        poll_error_context=f"disk {operation_label}",
+    )
 
 
 def extract_disk_io_stats(disk_service: Any) -> DiskIoStats | None:
@@ -419,27 +457,34 @@ def detach_vm_disk_tool(
         ) from exc
 
     if wait:
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(2)
-            try:
-                remaining = vm_service.disk_attachments_service().list()
-                found = any(
-                    str(getattr(getattr(a, "disk", None), "id", "")) == disk_id
-                    or str(getattr(a, "id", "")) == target_att_id
-                    for a in remaining
-                )
-                if not found:
-                    # Verify underlying disk is unlocked
-                    try:
-                        disk_obj = disks_service.disk_service(disk_id).get()
-                        d_st = getattr(getattr(disk_obj, "status", None), "value", "ok").lower()
-                        if d_st == "ok":
-                            break
-                    except Exception:
-                        break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during disk detach: %s", poll_exc)
+
+        def _check_disk_detached(_elapsed: float) -> bool | None:
+            remaining = vm_service.disk_attachments_service().list()
+            found = any(
+                str(getattr(getattr(a, "disk", None), "id", "")) == disk_id
+                or str(getattr(a, "id", "")) == target_att_id
+                for a in remaining
+            )
+            if not found:
+                # Verify underlying disk is unlocked
+                try:
+                    disk_obj = disks_service.disk_service(disk_id).get()
+                    d_st = getattr(getattr(disk_obj, "status", None), "value", "ok").lower()
+                    if d_st == "ok":
+                        return True
+                except Exception:
+                    return True
+            return None
+
+        poll_until(
+            timeout_seconds,
+            2,
+            _check_disk_detached,
+            f"Waiting for disk '{disk_id}' detach from VM '{vm_name}'",
+            f"Disk '{disk_id}' detached from VM '{vm_name}'.",
+            logger_instance=logger,
+            poll_error_context="disk detach",
+        )
 
     audit_log(
         "detach_vm_disk",
@@ -603,17 +648,25 @@ def create_vm_disk_tool(
         ) from exc
 
     if wait and created_disk_id:
-        start_time = time.time()
         disk_service = disks_service.disk_service(created_disk_id)
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(3)
-            try:
-                refreshed = disk_service.get()
-                st = getattr(getattr(refreshed, "status", None), "value", "").lower()
-                if st == "ok":
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during disk creation: %s", poll_exc)
+        last_status = "locked"
+
+        def _check_vm_disk_ok(_elapsed: float) -> bool | None:
+            nonlocal last_status
+            refreshed = disk_service.get()
+            st = getattr(getattr(refreshed, "status", None), "value", "").lower()
+            last_status = st or "locked"
+            return True if st == "ok" else None
+
+        poll_until(
+            timeout_seconds,
+            3,
+            _check_vm_disk_ok,
+            lambda: f"Waiting for disk '{actual_disk_name}' provisioning (status: {last_status})",
+            f"Disk '{actual_disk_name}' ready.",
+            logger_instance=logger,
+            poll_error_context="disk creation",
+        )
 
     audit_log(
         "create_vm_disk",
@@ -772,17 +825,27 @@ def create_disk_tool(
         ) from exc
 
     if wait and created_disk_id:
-        start_time = time.time()
         disk_service = disks_service.disk_service(created_disk_id)
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(3)
-            try:
-                refreshed = disk_service.get()
-                st = getattr(getattr(refreshed, "status", None), "value", "").lower()
-                if st == "ok":
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during floating disk creation: %s", poll_exc)
+        last_status = "locked"
+
+        def _check_floating_disk_ok(_elapsed: float) -> bool | None:
+            nonlocal last_status
+            refreshed = disk_service.get()
+            st = getattr(getattr(refreshed, "status", None), "value", "").lower()
+            last_status = st or "locked"
+            return True if st == "ok" else None
+
+        poll_until(
+            timeout_seconds,
+            3,
+            _check_floating_disk_ok,
+            lambda: (
+                f"Waiting for floating disk '{actual_disk_name}' provisioning (status: {last_status})"
+            ),
+            f"Floating disk '{actual_disk_name}' ready.",
+            logger_instance=logger,
+            poll_error_context="floating disk creation",
+        )
 
     audit_log(
         "ovirt_disk_create",
@@ -1203,19 +1266,14 @@ def move_disk_tool(
     disk_svc.move(storage_domain=sdk_types.StorageDomain(id=target_sd.id))
 
     if wait:
-        start_time = time.time()
-        time.sleep(2)
-        while time.time() - start_time < timeout:
-            time.sleep(3)
-            updated_disk = disk_svc.get()
-            status = str(getattr(updated_disk, "status", "ok")).lower()
-            if status == "ok":
-                break
-            if status == "illegal":
-                raise OvirtMCPError(
-                    f"Disk migration failed for disk '{disk.name}'. Status became 'illegal'.",
-                    details={"disk_id": str(disk.id), "status": status},
-                )
+        _wait_for_disk_ok(
+            disk_svc,
+            str(disk.id),
+            str(disk.name),
+            timeout,
+            f"move to '{target_sd.name}'",
+            "Disk migration",
+        )
 
     audit_log(
         "ovirt_disk_move",
@@ -1338,19 +1396,14 @@ def copy_disk_tool(
     disk_svc.copy(**copy_kwargs)
 
     if wait:
-        start_time = time.time()
-        time.sleep(2)
-        while time.time() - start_time < timeout:
-            time.sleep(3)
-            updated_disk = disk_svc.get()
-            status = str(getattr(updated_disk, "status", "ok")).lower()
-            if status == "ok":
-                break
-            if status == "illegal":
-                raise OvirtMCPError(
-                    f"Disk copy failed for disk '{disk.name}'. Status became 'illegal'.",
-                    details={"disk_id": str(disk.id), "status": status},
-                )
+        _wait_for_disk_ok(
+            disk_svc,
+            str(disk.id),
+            str(disk.name),
+            timeout,
+            f"copy to '{target_sd.name}'",
+            "Disk copy",
+        )
 
     audit_log(
         "ovirt_disk_copy",
@@ -1445,19 +1498,14 @@ def sparsify_disk_tool(
     disk_svc.sparsify()
 
     if wait:
-        start_time = time.time()
-        time.sleep(2)
-        while time.time() - start_time < timeout:
-            time.sleep(3)
-            updated_disk = disk_svc.get()
-            status = str(getattr(updated_disk, "status", "ok")).lower()
-            if status == "ok":
-                break
-            if status == "illegal":
-                raise OvirtMCPError(
-                    f"Disk sparsify failed for disk '{disk.name}'. Status became 'illegal'.",
-                    details={"disk_id": str(disk.id), "status": status},
-                )
+        _wait_for_disk_ok(
+            disk_svc,
+            str(disk.id),
+            str(disk.name),
+            timeout,
+            "sparsification",
+            "Disk sparsify",
+        )
 
     audit_log(
         "ovirt_disk_sparsify",
@@ -1546,19 +1594,14 @@ def reduce_disk_tool(
         raise OvirtMCPError(f"Failed to reduce disk '{disk_name}': {exc}") from exc
 
     if wait:
-        start_time = time.time()
-        time.sleep(2)
-        while time.time() - start_time < timeout:
-            time.sleep(3)
-            updated_disk = disk_svc.get()
-            status = str(getattr(updated_disk, "status", "ok")).lower()
-            if status == "ok":
-                break
-            if status == "illegal":
-                raise OvirtMCPError(
-                    f"Disk reduce failed for disk '{disk_name}'. Status became 'illegal'.",
-                    details={"disk_id": disk_id, "status": status},
-                )
+        _wait_for_disk_ok(
+            disk_svc,
+            disk_id,
+            disk_name,
+            timeout,
+            "reduction",
+            "Disk reduce",
+        )
 
     audit_log(
         "ovirt_disk_reduce",
@@ -1858,16 +1901,24 @@ def convert_disk_tool(
         raise OvirtMCPError(f"Failed to convert disk '{disk_name}': {exc}") from exc
 
     if wait:
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(3)
-            try:
-                updated = disk_svc.get()
-                st = str(getattr(getattr(updated, "status", None), "value", "ok")).lower()
-                if st != "locked":
-                    break
-            except Exception:
-                pass
+        last_status = "locked"
+
+        def _check_disk_converted(_elapsed: float) -> bool | None:
+            nonlocal last_status
+            updated = disk_svc.get()
+            st = str(getattr(getattr(updated, "status", None), "value", "ok")).lower()
+            last_status = st
+            return True if st != "locked" else None
+
+        poll_until(
+            timeout_seconds,
+            3,
+            _check_disk_converted,
+            lambda: (
+                f"Waiting for disk '{disk_name}' conversion to {fmt_lower} (status: {last_status})"
+            ),
+            f"Disk '{disk_name}' conversion finished.",
+        )
 
     audit_log(
         "ovirt_disk_convert",

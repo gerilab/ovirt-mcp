@@ -2,6 +2,7 @@
 
 import json
 import logging
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ from ovirt_mcp.client.exceptions import OvirtPermissionError, OvirtValidationErr
 from ovirt_mcp.config import get_config
 
 logger = logging.getLogger("ovirt_mcp.security")
+_audit_lock = threading.Lock()
 
 
 TRANSITIONAL_HOST_STATUSES: tuple[str, ...] = (
@@ -60,6 +62,58 @@ def _extract_status_string(status: Any, default_mock: str = "up") -> str:
     return str(val or default_mock).strip().lower()
 
 
+def _require_entity_status(
+    *,
+    entity_type: str,
+    entity_name: str,
+    current_status: Any,
+    allowed_statuses: tuple[str, ...],
+    action_name: str,
+    transitional_statuses: tuple[str, ...],
+    default_mock: str,
+    trans_hint: str,
+    log_prefix: str,
+    log_key: str,
+    detail_key: str,
+    requirement_noun: str | None = None,
+    suffix_note: str = "",
+    extra_hint: str = "",
+) -> None:
+    """Validate an oVirt entity's operational status against allowed states."""
+    curr = _extract_status_string(current_status, default_mock=default_mock)
+    allowed_lower = tuple(s.lower() for s in allowed_statuses)
+    if curr in allowed_lower:
+        return
+
+    is_transitional = curr in transitional_statuses
+    hint = f" {trans_hint}" if is_transitional else ""
+    allowed_str = ", ".join(f"'{s}'" for s in allowed_statuses)
+    noun = requirement_noun or f"the {entity_type}"
+    msg = (
+        f"Cannot execute '{action_name}' on {entity_type} '{entity_name}': Current status is '{curr}'. "
+        f"oVirt requires {noun} to be in one of the following states: {allowed_str}{suffix_note}.{hint}{extra_hint}"
+    )
+    logger.warning(
+        "%s: %s=%s current=%s allowed=%s action=%s",
+        log_prefix,
+        log_key,
+        entity_name,
+        curr,
+        allowed_statuses,
+        action_name,
+    )
+    raise OvirtValidationError(
+        msg,
+        details={
+            detail_key: entity_name,
+            "current_status": curr,
+            "allowed_statuses": list(allowed_statuses),
+            "is_transitional": is_transitional,
+            "action": action_name,
+        },
+    )
+
+
 def require_host_status(
     host_name: str,
     current_status: Any,
@@ -71,37 +125,21 @@ def require_host_status(
     Raises:
         OvirtValidationError: If current_status is not in allowed_statuses.
     """
-    curr = _extract_status_string(current_status, default_mock="up")
-    allowed_lower = tuple(s.lower() for s in allowed_statuses)
-    if curr not in allowed_lower:
-        is_transitional = curr in TRANSITIONAL_HOST_STATUSES
-        trans_hint = (
-            " Operations are strictly blocked while the host is in an ephemeral transitional state."
-            if is_transitional
-            else ""
-        )
-        allowed_str = ", ".join(f"'{s}'" for s in allowed_statuses)
-        msg = (
-            f"Cannot execute '{action_name}' on host '{host_name}': Current status is '{curr}'. "
-            f"oVirt requires the host to be in one of the following states: {allowed_str} (must be {allowed_str}).{trans_hint}"
-        )
-        logger.warning(
-            "HOST_STATUS_GUARD_REJECTED: host=%s current=%s allowed=%s action=%s",
-            host_name,
-            curr,
-            allowed_statuses,
-            action_name,
-        )
-        raise OvirtValidationError(
-            msg,
-            details={
-                "host_name": host_name,
-                "current_status": curr,
-                "allowed_statuses": list(allowed_statuses),
-                "is_transitional": is_transitional,
-                "action": action_name,
-            },
-        )
+    allowed_str = ", ".join(f"'{s}'" for s in allowed_statuses)
+    _require_entity_status(
+        entity_type="host",
+        entity_name=host_name,
+        current_status=current_status,
+        allowed_statuses=allowed_statuses,
+        action_name=action_name,
+        transitional_statuses=TRANSITIONAL_HOST_STATUSES,
+        default_mock="up",
+        trans_hint="Operations are strictly blocked while the host is in an ephemeral transitional state.",
+        log_prefix="HOST_STATUS_GUARD_REJECTED",
+        log_key="host",
+        detail_key="host_name",
+        suffix_note=f" (must be {allowed_str})",
+    )
 
 
 def require_vm_status(
@@ -116,41 +154,25 @@ def require_vm_status(
         OvirtValidationError: If current_status is not in allowed_statuses.
     """
     curr = _extract_status_string(current_status, default_mock="up")
-    allowed_lower = tuple(s.lower() for s in allowed_statuses)
-    if curr not in allowed_lower:
-        is_transitional = curr in TRANSITIONAL_VM_STATUSES
-        trans_hint = (
-            " Operations are strictly blocked while the virtual machine is in an ephemeral transitional state."
-            if is_transitional
-            else ""
-        )
-        down_hint = (
-            " Please stop the virtual machine first before executing this operation."
-            if allowed_statuses == ("down",) and curr != "down"
-            else ""
-        )
-        allowed_str = ", ".join(f"'{s}'" for s in allowed_statuses)
-        msg = (
-            f"Cannot execute '{action_name}' on VM '{vm_name}': Current status is '{curr}'. "
-            f"oVirt requires the VM to be in one of the following states: {allowed_str}.{trans_hint}{down_hint}"
-        )
-        logger.warning(
-            "VM_STATUS_GUARD_REJECTED: vm=%s current=%s allowed=%s action=%s",
-            vm_name,
-            curr,
-            allowed_statuses,
-            action_name,
-        )
-        raise OvirtValidationError(
-            msg,
-            details={
-                "vm_name": vm_name,
-                "current_status": curr,
-                "allowed_statuses": list(allowed_statuses),
-                "is_transitional": is_transitional,
-                "action": action_name,
-            },
-        )
+    down_hint = (
+        " Please stop the virtual machine first before executing this operation."
+        if allowed_statuses == ("down",) and curr != "down"
+        else ""
+    )
+    _require_entity_status(
+        entity_type="VM",
+        entity_name=vm_name,
+        current_status=current_status,
+        allowed_statuses=allowed_statuses,
+        action_name=action_name,
+        transitional_statuses=TRANSITIONAL_VM_STATUSES,
+        default_mock="up",
+        trans_hint="Operations are strictly blocked while the virtual machine is in an ephemeral transitional state.",
+        log_prefix="VM_STATUS_GUARD_REJECTED",
+        log_key="vm",
+        detail_key="vm_name",
+        extra_hint=down_hint,
+    )
 
 
 def require_storage_domain_status(
@@ -164,37 +186,20 @@ def require_storage_domain_status(
     Raises:
         OvirtValidationError: If current_status is not in allowed_statuses.
     """
-    curr = _extract_status_string(current_status, default_mock="active")
-    allowed_lower = tuple(s.lower() for s in allowed_statuses)
-    if curr not in allowed_lower:
-        is_transitional = curr in TRANSITIONAL_STORAGE_STATUSES
-        trans_hint = (
-            " Operations are strictly blocked while the storage domain is in an ephemeral transitional state."
-            if is_transitional
-            else ""
-        )
-        allowed_str = ", ".join(f"'{s}'" for s in allowed_statuses)
-        msg = (
-            f"Cannot execute '{action_name}' on storage domain '{domain_name}': Current status is '{curr}'. "
-            f"oVirt requires the domain to be in one of the following states: {allowed_str}.{trans_hint}"
-        )
-        logger.warning(
-            "STORAGE_STATUS_GUARD_REJECTED: domain=%s current=%s allowed=%s action=%s",
-            domain_name,
-            curr,
-            allowed_statuses,
-            action_name,
-        )
-        raise OvirtValidationError(
-            msg,
-            details={
-                "domain_name": domain_name,
-                "current_status": curr,
-                "allowed_statuses": list(allowed_statuses),
-                "is_transitional": is_transitional,
-                "action": action_name,
-            },
-        )
+    _require_entity_status(
+        entity_type="storage domain",
+        entity_name=domain_name,
+        current_status=current_status,
+        allowed_statuses=allowed_statuses,
+        action_name=action_name,
+        transitional_statuses=TRANSITIONAL_STORAGE_STATUSES,
+        default_mock="active",
+        trans_hint="Operations are strictly blocked while the storage domain is in an ephemeral transitional state.",
+        log_prefix="STORAGE_STATUS_GUARD_REJECTED",
+        log_key="domain",
+        detail_key="domain_name",
+        requirement_noun="the domain",
+    )
 
 
 def require_disk_status(
@@ -208,37 +213,19 @@ def require_disk_status(
     Raises:
         OvirtValidationError: If current_status is not in allowed_statuses.
     """
-    curr = _extract_status_string(current_status, default_mock="ok")
-    allowed_lower = tuple(s.lower() for s in allowed_statuses)
-    if curr not in allowed_lower:
-        is_transitional = curr in TRANSITIONAL_DISK_STATUSES
-        trans_hint = (
-            " Operations are strictly blocked while the disk is currently locked or illegal."
-            if is_transitional
-            else ""
-        )
-        allowed_str = ", ".join(f"'{s}'" for s in allowed_statuses)
-        msg = (
-            f"Cannot execute '{action_name}' on disk '{disk_id_or_name}': Current status is '{curr}'. "
-            f"oVirt requires the disk to be in one of the following states: {allowed_str}.{trans_hint}"
-        )
-        logger.warning(
-            "DISK_STATUS_GUARD_REJECTED: disk=%s current=%s allowed=%s action=%s",
-            disk_id_or_name,
-            curr,
-            allowed_statuses,
-            action_name,
-        )
-        raise OvirtValidationError(
-            msg,
-            details={
-                "disk": disk_id_or_name,
-                "current_status": curr,
-                "allowed_statuses": list(allowed_statuses),
-                "is_transitional": is_transitional,
-                "action": action_name,
-            },
-        )
+    _require_entity_status(
+        entity_type="disk",
+        entity_name=disk_id_or_name,
+        current_status=current_status,
+        allowed_statuses=allowed_statuses,
+        action_name=action_name,
+        transitional_statuses=TRANSITIONAL_DISK_STATUSES,
+        default_mock="ok",
+        trans_hint="Operations are strictly blocked while the disk is currently locked or illegal.",
+        log_prefix="DISK_STATUS_GUARD_REJECTED",
+        log_key="disk",
+        detail_key="disk",
+    )
 
 
 def require_snapshot_status(
@@ -252,37 +239,19 @@ def require_snapshot_status(
     Raises:
         OvirtValidationError: If current_status is not in allowed_statuses.
     """
-    curr = _extract_status_string(current_status, default_mock="ok")
-    allowed_lower = tuple(s.lower() for s in allowed_statuses)
-    if curr not in allowed_lower:
-        is_transitional = curr in TRANSITIONAL_SNAPSHOT_STATUSES
-        trans_hint = (
-            " Operations are strictly blocked while the snapshot is locked."
-            if is_transitional
-            else ""
-        )
-        allowed_str = ", ".join(f"'{s}'" for s in allowed_statuses)
-        msg = (
-            f"Cannot execute '{action_name}' on snapshot '{snapshot_desc_or_id}': Current status is '{curr}'. "
-            f"oVirt requires the snapshot to be in one of the following states: {allowed_str}.{trans_hint}"
-        )
-        logger.warning(
-            "SNAPSHOT_STATUS_GUARD_REJECTED: snapshot=%s current=%s allowed=%s action=%s",
-            snapshot_desc_or_id,
-            curr,
-            allowed_statuses,
-            action_name,
-        )
-        raise OvirtValidationError(
-            msg,
-            details={
-                "snapshot": snapshot_desc_or_id,
-                "current_status": curr,
-                "allowed_statuses": list(allowed_statuses),
-                "is_transitional": is_transitional,
-                "action": action_name,
-            },
-        )
+    _require_entity_status(
+        entity_type="snapshot",
+        entity_name=snapshot_desc_or_id,
+        current_status=current_status,
+        allowed_statuses=allowed_statuses,
+        action_name=action_name,
+        transitional_statuses=TRANSITIONAL_SNAPSHOT_STATUSES,
+        default_mock="ok",
+        trans_hint="Operations are strictly blocked while the snapshot is locked.",
+        log_prefix="SNAPSHOT_STATUS_GUARD_REJECTED",
+        log_key="snapshot",
+        detail_key="snapshot",
+    )
 
 
 def require_template_status(
@@ -296,37 +265,19 @@ def require_template_status(
     Raises:
         OvirtValidationError: If current_status is not in allowed_statuses.
     """
-    curr = _extract_status_string(current_status, default_mock="ok")
-    allowed_lower = tuple(s.lower() for s in allowed_statuses)
-    if curr not in allowed_lower:
-        is_transitional = curr in TRANSITIONAL_TEMPLATE_STATUSES
-        trans_hint = (
-            " Operations are strictly blocked while the template is in an ephemeral transitional state (e.g. locked)."
-            if is_transitional
-            else ""
-        )
-        allowed_str = ", ".join(f"'{s}'" for s in allowed_statuses)
-        msg = (
-            f"Cannot execute '{action_name}' on template '{template_name}': Current status is '{curr}'. "
-            f"oVirt requires the template to be in one of the following states: {allowed_str}.{trans_hint}"
-        )
-        logger.warning(
-            "TEMPLATE_STATUS_GUARD_REJECTED: template=%s current=%s allowed=%s action=%s",
-            template_name,
-            curr,
-            allowed_statuses,
-            action_name,
-        )
-        raise OvirtValidationError(
-            msg,
-            details={
-                "template_name": template_name,
-                "current_status": curr,
-                "allowed_statuses": list(allowed_statuses),
-                "is_transitional": is_transitional,
-                "action": action_name,
-            },
-        )
+    _require_entity_status(
+        entity_type="template",
+        entity_name=template_name,
+        current_status=current_status,
+        allowed_statuses=allowed_statuses,
+        action_name=action_name,
+        transitional_statuses=TRANSITIONAL_TEMPLATE_STATUSES,
+        default_mock="ok",
+        trans_hint="Operations are strictly blocked while the template is in an ephemeral transitional state (e.g. locked).",
+        log_prefix="TEMPLATE_STATUS_GUARD_REJECTED",
+        log_key="template",
+        detail_key="template_name",
+    )
 
 
 def require_mutation_allowed(action_name: str) -> None:
@@ -383,7 +334,6 @@ def audit_log(action_name: str, target: str, details: dict[str, Any], status: st
     if config.ovirt_audit_log_file:
         try:
             log_path = Path(config.ovirt_audit_log_file)
-            log_path.parent.mkdir(parents=True, exist_ok=True)
             record = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "action": action_name,
@@ -392,8 +342,11 @@ def audit_log(action_name: str, target: str, details: dict[str, Any], status: st
                 "status": status,
                 "details": details,
             }
-            with open(log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, default=str) + "\n")
+            line = json.dumps(record, default=str) + "\n"
+            with _audit_lock:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(line)
         except Exception as exc:
             logger.warning(
                 "Failed to write audit log record to '%s': %s",

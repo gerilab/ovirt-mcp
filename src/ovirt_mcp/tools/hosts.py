@@ -32,10 +32,12 @@ from ovirt_mcp.models.host import (
     HostPowerManagement,
     HostPowerManagementResult,
     HostStats,
+    HostStorageConnectionInfo,
     HostSummary,
     HostUpgradeCheckResult,
     HostUpgradeResult,
 )
+from ovirt_mcp.tool_metadata import poll_until
 from ovirt_mcp.tools.guards import (
     audit_log,
     require_destructive_confirmation,
@@ -699,18 +701,29 @@ def maintenance_host_tool(
     curr_status = "preparing_for_maintenance"
     active_count = 0
     if wait:
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(5)
-            try:
-                refreshed = host_service.get()
-                st = getattr(getattr(refreshed, "status", None), "value", "").lower()
-                curr_status = st
-                active_count, _ = _get_active_vms_on_host(system_service, h_name, h_id)
-                if st == "maintenance" and active_count == 0:
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during host maintenance: %s", poll_exc)
+
+        def _check_host_maintenance(_elapsed: float) -> str | None:
+            nonlocal curr_status, active_count
+            refreshed = host_service.get()
+            st = getattr(getattr(refreshed, "status", None), "value", "").lower()
+            curr_status = st
+            active_count, _ = _get_active_vms_on_host(system_service, h_name, h_id)
+            if st == "maintenance" and active_count == 0:
+                return st
+            return None
+
+        poll_until(
+            timeout_seconds,
+            5,
+            _check_host_maintenance,
+            lambda: (
+                f"Waiting for host '{h_name}' maintenance "
+                f"(status: {curr_status}, active VMs: {active_count})"
+            ),
+            f"Host '{h_name}' reached maintenance mode.",
+            logger_instance=logger,
+            poll_error_context="host maintenance",
+        )
 
         if curr_status != "maintenance":
             audit_log(
@@ -849,17 +862,23 @@ def activate_host_tool(
 
     curr_status = "activating"
     if wait:
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(3)
-            try:
-                refreshed = host_service.get()
-                st = getattr(getattr(refreshed, "status", None), "value", "").lower()
-                curr_status = st
-                if st == "up":
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during host activation: %s", poll_exc)
+
+        def _check_host_up(_elapsed: float) -> str | None:
+            nonlocal curr_status
+            refreshed = host_service.get()
+            st = getattr(getattr(refreshed, "status", None), "value", "").lower()
+            curr_status = st
+            return st if st == "up" else None
+
+        poll_until(
+            timeout_seconds,
+            3,
+            _check_host_up,
+            lambda: f"Waiting for host '{h_name}' activation (status: {curr_status})",
+            f"Host '{h_name}' is up.",
+            logger_instance=logger,
+            poll_error_context="host activation",
+        )
 
         if curr_status != "up":
             audit_log("activate_host", h_name, {"host_id": h_id, "status": curr_status}, "TIMEOUT")
@@ -1028,17 +1047,25 @@ def restart_host_tool(
 
     curr_status = "reboot"
     if wait:
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(5)
-            try:
-                refreshed = host_service.get()
-                st = getattr(getattr(refreshed, "status", None), "value", "").lower()
-                curr_status = st
-                if st in ("maintenance", "up") and (time.time() - start_time > 15):
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during host restart: %s", poll_exc)
+
+        def _check_host_restarted(elapsed: float) -> str | None:
+            nonlocal curr_status
+            refreshed = host_service.get()
+            st = getattr(getattr(refreshed, "status", None), "value", "").lower()
+            curr_status = st
+            if st in ("maintenance", "up") and elapsed > 15:
+                return st
+            return None
+
+        poll_until(
+            timeout_seconds,
+            5,
+            _check_host_restarted,
+            lambda: f"Waiting for host '{h_name}' fence restart (status: {curr_status})",
+            f"Host '{h_name}' reboot completed.",
+            logger_instance=logger,
+            poll_error_context="host restart",
+        )
 
     audit_log("restart_host", h_name, {"host_id": h_id, "status": curr_status}, "SUCCESS")
     return HostLifecycleResult(
@@ -1208,17 +1235,23 @@ def stop_host_tool(
 
     curr_status = "down"
     if wait:
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(5)
-            try:
-                refreshed = host_service.get()
-                st = getattr(getattr(refreshed, "status", None), "value", "").lower()
-                curr_status = st
-                if st in ("down", "maintenance"):
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during host stop: %s", poll_exc)
+
+        def _check_host_stopped(_elapsed: float) -> str | None:
+            nonlocal curr_status
+            refreshed = host_service.get()
+            st = getattr(getattr(refreshed, "status", None), "value", "").lower()
+            curr_status = st
+            return st if st in ("down", "maintenance") else None
+
+        poll_until(
+            timeout_seconds,
+            5,
+            _check_host_stopped,
+            lambda: f"Waiting for host '{h_name}' fence stop (status: {curr_status})",
+            f"Host '{h_name}' stopped.",
+            logger_instance=logger,
+            poll_error_context="host stop",
+        )
 
     audit_log("stop_host", h_name, {"host_id": h_id, "status": curr_status}, "SUCCESS")
     return HostLifecycleResult(
@@ -1321,17 +1354,23 @@ def start_host_tool(
 
     curr_status = "up"
     if wait:
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(5)
-            try:
-                refreshed = host_service.get()
-                st = getattr(getattr(refreshed, "status", None), "value", "").lower()
-                curr_status = st
-                if st in ("up", "maintenance"):
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during host start: %s", poll_exc)
+
+        def _check_host_started(_elapsed: float) -> str | None:
+            nonlocal curr_status
+            refreshed = host_service.get()
+            st = getattr(getattr(refreshed, "status", None), "value", "").lower()
+            curr_status = st
+            return st if st in ("up", "maintenance") else None
+
+        poll_until(
+            timeout_seconds,
+            5,
+            _check_host_started,
+            lambda: f"Waiting for host '{h_name}' power-on (status: {curr_status})",
+            f"Host '{h_name}' started.",
+            logger_instance=logger,
+            poll_error_context="host start",
+        )
 
     audit_log("start_host", h_name, {"host_id": h_id, "status": curr_status}, "SUCCESS")
     return HostLifecycleResult(
@@ -2739,14 +2778,14 @@ def list_host_devices_tool(
     return results
 
 
-def list_host_storage_tool(name_or_id: str) -> list[dict[str, Any]]:
+def list_host_storage_tool(name_or_id: str) -> list[HostStorageConnectionInfo]:
     """List storage connections and domains accessible to a hypervisor host.
 
     Args:
         name_or_id: Display name or UUID of the hypervisor host.
 
     Returns:
-        List of dictionaries with storage domain/connection metadata.
+        List of HostStorageConnectionInfo objects describing storage connections.
     """
     client = get_client()
     conn = client.get_connection()
@@ -2766,16 +2805,16 @@ def list_host_storage_tool(name_or_id: str) -> list[dict[str, Any]]:
             details={"host_id": h_id, "error": str(exc)},
         ) from exc
 
-    results: list[dict[str, Any]] = []
+    results: list[HostStorageConnectionInfo] = []
     for s in storage_list:
         results.append(
-            {
-                "id": str(getattr(s, "id", "")),
-                "name": str(getattr(s, "name", "")),
-                "type": getattr(getattr(s, "type", None), "value", None),
-                "address": getattr(s, "address", None),
-                "target": getattr(s, "target", None),
-            }
+            HostStorageConnectionInfo(
+                id=str(getattr(s, "id", "")),
+                name=str(getattr(s, "name", "")),
+                type=getattr(getattr(s, "type", None), "value", None),
+                address=getattr(s, "address", None),
+                target=getattr(s, "target", None),
+            )
         )
 
     return results

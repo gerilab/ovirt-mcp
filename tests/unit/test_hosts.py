@@ -752,8 +752,8 @@ def test_list_host_storage_success() -> None:
         storage = list_host_storage_tool("olvmhost002.example.com")
 
     assert len(storage) == 1
-    assert storage[0]["name"] == "Data"
-    assert storage[0]["type"] == "nfs"
+    assert storage[0].name == "Data"
+    assert storage[0].type == "nfs"
 
 
 def test_maintenance_host_dry_run_bypasses_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:

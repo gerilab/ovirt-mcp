@@ -1,7 +1,6 @@
 """Tools for managing oVirt / OLVM templates, golden images, and template lifecycle."""
 
 import logging
-import time
 from typing import Any
 
 import ovirtsdk4.types as sdk_types
@@ -14,6 +13,7 @@ from ovirt_mcp.models.template import (
     TemplateResult,
     TemplateSummary,
 )
+from ovirt_mcp.tool_metadata import poll_until
 from ovirt_mcp.tools.guards import (
     audit_log,
     require_destructive_confirmation,
@@ -299,19 +299,31 @@ def create_template_from_vm_tool(
     t_inst = t_svc.template_service(t_id)
 
     if wait:
-        start_time = time.time()
-        time.sleep(2)
-        while time.time() - start_time < timeout:
+        last_status = "locked"
+
+        def _check_template_ready(_elapsed: float) -> bool | None:
+            nonlocal last_status
             updated = t_inst.get()
             status = str(getattr(updated, "status", "ok")).lower()
+            last_status = status
             if status == "ok":
-                break
+                return True
             if status == "illegal":
                 raise OvirtMCPError(
                     f"Template creation failed for '{template_name}'. Status became 'illegal'.",
                     details={"template_id": t_id, "status": status},
                 )
-            time.sleep(3)
+            return None
+
+        poll_until(
+            timeout,
+            3,
+            _check_template_ready,
+            lambda: f"Waiting for template '{template_name}' creation (status: {last_status})",
+            f"Template '{template_name}' is ready.",
+            initial_delay_seconds=2,
+            sleep_before_check=False,
+        )
 
     audit_log(
         "ovirt_template_create_from_vm",
@@ -412,15 +424,24 @@ def delete_template_tool(
         ) from exc
 
     if wait:
-        start_time = time.time()
-        time.sleep(2)
-        while time.time() - start_time < timeout:
+
+        def _check_template_deleted(_elapsed: float) -> bool | None:
             try:
                 t_inst.get()
-                time.sleep(2)
+                return None
             except Exception:
                 # 404 / NotFound means removal finished
-                break
+                return True
+
+        poll_until(
+            timeout,
+            2,
+            _check_template_deleted,
+            f"Waiting for template '{t_name}' deletion to complete",
+            f"Template '{t_name}' deleted.",
+            initial_delay_seconds=2,
+            sleep_before_check=False,
+        )
 
     audit_log(
         "ovirt_template_delete",

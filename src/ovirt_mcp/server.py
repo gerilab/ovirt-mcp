@@ -1,14 +1,28 @@
 """Model Context Protocol (MCP) Server entrypoint for oVirt / OLVM."""
 
+import argparse
+import asyncio
+import contextlib
 import functools
+import hmac
 import inspect
+import json
 import logging
 import sys
-from typing import Any
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Annotated, Any
 
-from mcp.server.mcpserver import MCPServer
+import anyio
+from mcp.server.auth.provider import AccessToken, TokenVerifier
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import CallToolResult, InputRequiredResult
+from mcp.types import Tool as MCPTool
+from pydantic import AnyHttpUrl, Field
 
+from ovirt_mcp import __version__
 from ovirt_mcp.client import get_client
 from ovirt_mcp.config import get_config
 from ovirt_mcp.models.affinity import (
@@ -67,6 +81,7 @@ from ovirt_mcp.models.host import (
     HostNumaNodeInfo,
     HostPowerManagementResult,
     HostStats,
+    HostStorageConnectionInfo,
     HostSummary,
     HostUpgradeCheckResult,
     HostUpgradeResult,
@@ -107,6 +122,7 @@ from ovirt_mcp.models.storage import (
     StorageDomainResult,
     StorageDomainSummary,
 )
+from ovirt_mcp.models.system import SystemStatus
 from ovirt_mcp.models.tag import (
     TagAssignmentResult,
     TagResult,
@@ -148,6 +164,13 @@ from ovirt_mcp.models.vm_pool import (
     VmPoolDetail,
     VmPoolResult,
     VmPoolSummary,
+)
+from ovirt_mcp.tool_metadata import (
+    build_tool_annotations,
+    build_tool_title,
+    is_tool_enabled,
+    reset_current_mcp_context,
+    set_current_mcp_context,
 )
 from ovirt_mcp.tools.affinity import (
     ovirt_affinity_label_create as create_affinity_label_tool,
@@ -204,6 +227,7 @@ from ovirt_mcp.tools.clusters import (
     create_cluster_tool,
     delete_cluster_tool,
     get_cluster_tool,
+    get_scheduling_policy_property_specs,
     get_scheduling_policy_tool,
     list_clusters_tool,
     list_scheduling_policies_tool,
@@ -445,10 +469,119 @@ logging.basicConfig(
 logger = logging.getLogger("ovirt_mcp")
 
 
+class StaticBearerTokenVerifier(TokenVerifier):
+    """Constant-time static Bearer token verifier for HTTP/SSE network deployments."""
+
+    def __init__(self, expected_token: str) -> None:
+        self._expected_bytes = expected_token.encode("utf-8")
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        """Validate incoming Bearer token using constant-time comparison."""
+        if hmac.compare_digest(token.encode("utf-8"), self._expected_bytes):
+            return AccessToken(
+                token=token,
+                client_id="ovirt-mcp-client",
+                scopes=["ovirt"],
+            )
+        return None
+
+
+@contextlib.asynccontextmanager
+async def _server_lifespan(_server: MCPServer[Any]) -> AsyncIterator[None]:
+    """Ensure active oVirt SDK connections are gracefully closed on server shutdown."""
+    try:
+        yield
+    finally:
+        get_client().close()
+
+
 class OvirtMCPServer(MCPServer):
-    """Custom MCPServer subclass that intercepts unexpected errors and surfaces descriptive ToolError messages."""
+    """Enterprise MCPServer subclass providing annotations, profile filtering, progress context, and error mapping."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._tool_profile: str = "full"
+        self._tool_groups: str | None = None
+
+    def configure_network_auth(
+        self,
+        token: str | None,
+        host: str,
+        port: int,
+        transport: str = "network",
+    ) -> None:
+        """Enable Bearer token verification on HTTP/SSE transports when MCP_AUTH_TOKEN is set."""
+        clean_token = token.strip() if token else ""
+        if clean_token:
+            base_url = AnyHttpUrl(f"http://{host}:{port}")
+            self._token_verifier = StaticBearerTokenVerifier(clean_token)
+            self.settings.auth = AuthSettings(
+                issuer_url=base_url,
+                resource_server_url=base_url,
+                required_scopes=["ovirt"],
+                validate_token_resource=False,
+            )
+        else:
+            self._token_verifier = None
+            self.settings.auth = None
+            if host not in ("127.0.0.1", "localhost", "::1"):
+                logger.warning(
+                    "SECURITY WARNING: Starting '%s' transport on non-loopback host '%s:%d' "
+                    "without MCP_AUTH_TOKEN configured. Restrict network access or configure MCP_AUTH_TOKEN.",
+                    transport,
+                    host,
+                    port,
+                )
+
+    def set_tool_filter(self, profile: str = "full", groups: str | None = None) -> int:
+        """Configure tool exposure filters using public MCPServer APIs."""
+        is_tool_enabled("ovirt_test_connection", profile=profile, groups=groups)
+        self._tool_profile = profile
+        self._tool_groups = groups
+        registered = self._tool_manager.list_tools()
+        return sum(1 for t in registered if is_tool_enabled(t.name, profile=profile, groups=groups))
+
+    async def list_tools(self) -> list[MCPTool]:
+        """Return registered tools filtered by active profile and group policy."""
+        tools = await super().list_tools()
+        return [
+            t
+            for t in tools
+            if is_tool_enabled(t.name, profile=self._tool_profile, groups=self._tool_groups)
+        ]
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: Context[Any, Any] | None = None,
+    ) -> CallToolResult | InputRequiredResult:
+        """Enforce profile filtering and bind MCP progress context around tool execution."""
+        if not is_tool_enabled(name, profile=self._tool_profile, groups=self._tool_groups):
+            raise ToolError(f"Tool '{name}' is disabled under profile '{self._tool_profile}'.")
+
+        token = set_current_mcp_context(context)
+        should_report = bool(arguments and arguments.get("wait"))
+        if should_report and context is not None:
+            with contextlib.suppress(Exception):
+                await context.report_progress(0.0, 100.0, f"Starting {name}...")
+        try:
+            result = await super().call_tool(name, arguments, context)
+            if should_report and context is not None:
+                with contextlib.suppress(Exception):
+                    await context.report_progress(100.0, 100.0, f"Completed {name}.")
+            return result
+        finally:
+            reset_current_mcp_context(token)
 
     def tool(self, *args: Any, **kwargs: Any) -> Any:
+        tool_name = kwargs.get("name") or (args[0] if args and isinstance(args[0], str) else None)
+        if isinstance(tool_name, str) and tool_name.startswith("ovirt_"):
+            if kwargs.get("title") is None:
+                kwargs["title"] = build_tool_title(tool_name)
+            if kwargs.get("annotations") is None:
+                kwargs["annotations"] = build_tool_annotations(tool_name, title=kwargs.get("title"))
+
         decorator = super().tool(*args, **kwargs)
 
         def wrapper(fn: Any) -> Any:
@@ -465,19 +598,18 @@ class OvirtMCPServer(MCPServer):
                         raise ToolError(f"Error executing {fn.__name__}: {exc}") from exc
 
                 return decorator(safe_async_fn)
-            else:
 
-                @functools.wraps(fn)
-                def safe_fn(*f_args: Any, **f_kwargs: Any) -> Any:
-                    try:
-                        return fn(*f_args, **f_kwargs)
-                    except ToolError:
-                        raise
-                    except Exception as exc:
-                        logger.exception("Error executing tool %s: %s", fn.__name__, exc)
-                        raise ToolError(f"Error executing {fn.__name__}: {exc}") from exc
+            @functools.wraps(fn)
+            def safe_fn(*f_args: Any, **f_kwargs: Any) -> Any:
+                try:
+                    return fn(*f_args, **f_kwargs)
+                except ToolError:
+                    raise
+                except Exception as exc:
+                    logger.exception("Error executing tool %s: %s", fn.__name__, exc)
+                    raise ToolError(f"Error executing {fn.__name__}: {exc}") from exc
 
-                return decorator(safe_fn)
+            return decorator(safe_fn)
 
         return wrapper
 
@@ -485,6 +617,10 @@ class OvirtMCPServer(MCPServer):
 # Initialize MCP Server
 mcp = OvirtMCPServer(
     name="ovirt-mcp",
+    title="oVirt / OLVM MCP Server",
+    version=__version__,
+    website_url="https://github.com/gerilab/ovirt-mcp",
+    lifespan=_server_lifespan,
     instructions=(
         "Enterprise MCP server for managing oVirt and Oracle Linux Virtualization Manager (OLVM) "
         "virtualization clusters, virtual machines, storage domains, and networks."
@@ -496,16 +632,14 @@ mcp = OvirtMCPServer(
     name="ovirt_test_connection",
     description="Test connection to the oVirt / OLVM Engine and retrieve product version and status.",
 )
-def ovirt_test_connection() -> dict[str, Any]:
+def ovirt_test_connection() -> SystemStatus:
     """Test connection to the oVirt / OLVM Engine and return health/status info."""
     client = get_client()
     try:
-        return client.test_connection()
+        return SystemStatus(**client.test_connection())
     except Exception as exc:
-        return {
-            "status": "error",
-            "message": str(exc),
-        }
+        logger.warning("Engine connection test failed: %s", exc)
+        raise ToolError(f"Connection test failed: {exc}") from exc
 
 
 @mcp.tool(
@@ -513,10 +647,20 @@ def ovirt_test_connection() -> dict[str, Any]:
     description="List virtual machines with optional filtering by cluster, status, or search query.",
 )
 def ovirt_vm_list(
-    cluster: str | None = None,
-    status: str | None = None,
-    search_query: str | None = None,
-    max_results: int = 100,
+    cluster: Annotated[
+        str | None, Field(description="Optional cluster name to filter virtual machines.")
+    ] = None,
+    status: Annotated[
+        str | None,
+        Field(description="Optional VM power status filter (e.g. 'up', 'down', 'paused')."),
+    ] = None,
+    search_query: Annotated[
+        str | None,
+        Field(description="Optional raw oVirt engine search expression (e.g. 'name=web*')."),
+    ] = None,
+    max_results: Annotated[
+        int, Field(description="Maximum number of virtual machines to return (default: 100).")
+    ] = 100,
 ) -> list[VmSummary]:
     """List virtual machines in oVirt / OLVM with power status, resources, and IP addresses."""
     return list_vms_tool(
@@ -535,7 +679,15 @@ def ovirt_vm_list(
         "Set compact=False for complete engineering details (CPU topology, memory policy, I/O threads, affinity, disks, NICs)."
     ),
 )
-def ovirt_vm_get(name_or_id: str, compact: bool | None = None) -> VmDetail | VmCompactDetail:
+def ovirt_vm_get(
+    name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
+    compact: Annotated[
+        bool | None,
+        Field(
+            description="If True, returns a lightweight summary (saving ~75% tokens for smaller LLMs). If False, returns full engineering details. If None, defaults to the server setting (MCP_COMPACT_MODE)."
+        ),
+    ] = None,
+) -> VmDetail | VmCompactDetail:
     """Retrieve detailed configuration and status of a single virtual machine."""
     return get_vm_tool(name_or_id, compact=compact)
 
@@ -545,9 +697,14 @@ def ovirt_vm_get(name_or_id: str, compact: bool | None = None) -> VmDetail | VmC
     description="Retrieve audit history, shutdown causes, error messages, and operational events for a specific virtual machine.",
 )
 def ovirt_vm_events(
-    name_or_id: str,
-    max_events: int = 25,
-    severity: str | None = None,
+    name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
+    max_events: Annotated[
+        int, Field(description="Maximum number of events to return (default: 25).")
+    ] = 25,
+    severity: Annotated[
+        str | None,
+        Field(description="Optional severity filter (e.g. 'normal', 'warning', 'error', 'alert')."),
+    ] = None,
 ) -> list[VmEvent]:
     """Retrieve audit history and operational events for a virtual machine."""
     return list_vm_events_tool(
@@ -566,21 +723,49 @@ def ovirt_vm_events(
     ),
 )
 def ovirt_vm_start(
-    name_or_id: str,
-    pause: bool = False,
-    use_cloud_init: bool = False,
-    use_sysprep: bool = False,
-    use_ignition: bool = False,
-    cloud_init_script: str | None = None,
-    cloud_init_hostname: str | None = None,
-    cloud_init_ssh_keys: str | None = None,
-    cloud_init_password: str | None = None,
-    sysprep_admin_password: str | None = None,
-    ignition_script: str | None = None,
-    wait: bool = False,
-    timeout_seconds: int = 60,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    pause: Annotated[bool, Field(description="If True, boots VM into paused state.")] = False,
+    use_cloud_init: Annotated[
+        bool, Field(description="If True, enables Cloud-Init initialization for this run.")
+    ] = False,
+    use_sysprep: Annotated[
+        bool, Field(description="If True, enables Windows Sysprep initialization for this run.")
+    ] = False,
+    use_ignition: Annotated[
+        bool, Field(description="If True, enables Ignition initialization (CoreOS) for this run.")
+    ] = False,
+    cloud_init_script: Annotated[
+        str | None, Field(description="Run-Once user-data YAML script override.")
+    ] = None,
+    cloud_init_hostname: Annotated[
+        str | None, Field(description="Run-Once guest hostname override.")
+    ] = None,
+    cloud_init_ssh_keys: Annotated[
+        str | None, Field(description="Run-Once authorized SSH public keys override.")
+    ] = None,
+    cloud_init_password: Annotated[
+        str | None, Field(description="Run-Once root/guest user password override.")
+    ] = None,
+    sysprep_admin_password: Annotated[
+        str | None, Field(description="Run-Once Windows administrator password override.")
+    ] = None,
+    ignition_script: Annotated[
+        str | None, Field(description="Run-Once Ignition JSON configuration script override.")
+    ] = None,
+    wait: Annotated[
+        bool,
+        Field(
+            description="If True, waits synchronously until VM reaches 'up' (or 'paused') state."
+        ),
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 60,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, simulates the start operation and validates state without powering on."
+        ),
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
 ) -> VmLifecycleResult:
     """Power on a virtual machine."""
     return start_vm_tool(
@@ -614,13 +799,29 @@ def ovirt_vm_start(
     ),
 )
 def ovirt_vm_stop(
-    name_or_id: str,
-    graceful: bool = True,
-    force: bool = False,
-    confirm: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 60,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    graceful: Annotated[
+        bool,
+        Field(
+            description="If True (default), initiates a clean operating system shutdown inside the guest through the oVirt/QEMU guest agent (vtools) and ACPI, allowing guest services to terminate cleanly and flush disk buffers. If False, executes an immediate hard power-off."
+        ),
+    ] = True,
+    force: Annotated[
+        bool, Field(description="If True, forces stop/shutdown even if backup is running.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    wait: Annotated[
+        bool, Field(description="If True, waits synchronously until VM reaches 'down' state.")
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 60,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, simulates the stop/shutdown and returns projected outcome without changing power state."
+        ),
+    ] = False,
 ) -> VmLifecycleResult:
     """Shut down or power off a virtual machine."""
     return stop_vm_tool(
@@ -645,12 +846,23 @@ def ovirt_vm_stop(
     ),
 )
 def ovirt_vm_shutdown(
-    name_or_id: str,
-    force: bool = False,
-    confirm: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 60,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    force: Annotated[
+        bool, Field(description="If True, forces stop/shutdown even if backup is running.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    wait: Annotated[
+        bool, Field(description="If True, waits synchronously until VM reaches 'down' state.")
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 60,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, simulates the stop/shutdown and returns projected outcome without changing power state."
+        ),
+    ] = False,
 ) -> VmLifecycleResult:
     """Initiate a clean, graceful shutdown of a VM via guest agent/tools."""
     return stop_vm_tool(
@@ -673,12 +885,26 @@ def ovirt_vm_shutdown(
     ),
 )
 def ovirt_vm_reboot(
-    name_or_id: str,
-    force: bool = False,
-    confirm: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 60,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    force: Annotated[
+        bool, Field(description="If True, forces reboot even if a backup is running.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    wait: Annotated[
+        bool,
+        Field(
+            description="If True, waits synchronously until VM restarts and returns to 'up' status."
+        ),
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 60,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, simulates reboot and verifies pre-conditions without resetting the VM."
+        ),
+    ] = False,
 ) -> VmLifecycleResult:
     """Reboot a virtual machine."""
     return reboot_vm_tool(
@@ -699,9 +925,13 @@ def ovirt_vm_reboot(
     ),
 )
 def ovirt_vm_cancel_migration(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> VmLifecycleResult:
     """Cancel an in-progress live migration."""
     return cancel_vm_migration_tool(name_or_id=name_or_id, dry_run=dry_run, confirm=confirm)
@@ -715,9 +945,13 @@ def ovirt_vm_cancel_migration(
     ),
 )
 def ovirt_vm_suspend(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> VmLifecycleResult:
     """Suspend a virtual machine to disk."""
     return suspend_vm_tool(name_or_id=name_or_id, dry_run=dry_run, confirm=confirm)
@@ -731,9 +965,13 @@ def ovirt_vm_suspend(
     ),
 )
 def ovirt_vm_reset(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> VmLifecycleResult:
     """Execute a hard hardware reset on a virtual machine."""
     return reset_vm_tool(name_or_id=name_or_id, dry_run=dry_run, confirm=confirm)
@@ -747,9 +985,13 @@ def ovirt_vm_reset(
     ),
 )
 def ovirt_vm_freeze_filesystems(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> VmLifecycleResult:
     """Freeze guest filesystems via guest agent."""
     return freeze_vm_filesystems_tool(name_or_id=name_or_id, dry_run=dry_run, confirm=confirm)
@@ -763,9 +1005,13 @@ def ovirt_vm_freeze_filesystems(
     ),
 )
 def ovirt_vm_thaw_filesystems(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> VmLifecycleResult:
     """Thaw guest filesystems via guest agent."""
     return thaw_vm_filesystems_tool(name_or_id=name_or_id, dry_run=dry_run, confirm=confirm)
@@ -779,10 +1025,16 @@ def ovirt_vm_thaw_filesystems(
     ),
 )
 def ovirt_vm_auto_pin(
-    name_or_id: str,
-    optimize_cpu_settings: bool = False,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    optimize_cpu_settings: Annotated[
+        bool, Field(description="Whether to also optimize CPU socket/core topology settings.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> VmLifecycleResult:
     """Apply automated CPU and NUMA node pinning to a VM."""
     return auto_pin_vm_tool(
@@ -803,47 +1055,118 @@ def ovirt_vm_auto_pin(
     ),
 )
 def ovirt_vm_create(
-    name: str,
-    cluster: str,
-    template: str = "Blank",
-    memory_mb: int = 2048,
-    cpu_cores: int = 1,
-    cpu_sockets: int = 1,
-    description: str | None = None,
-    os_type: str | None = None,
-    disk_size_gb: int | None = None,
-    storage_domain: str | None = None,
-    network_profile: str | None = None,
-    cloud_init_hostname: str | None = None,
-    cloud_init_user: str | None = None,
-    cloud_init_password: str | None = None,
-    cloud_init_ssh_keys: str | None = None,
-    cloud_init_script: str | None = None,
-    cloud_init_dns_servers: str | None = None,
-    cloud_init_dns_search: str | None = None,
-    cloud_init_regenerate_ssh_keys: bool | None = None,
-    cloud_init_timezone: str | None = None,
-    sysprep_domain: str | None = None,
-    sysprep_active_directory_ou: str | None = None,
-    sysprep_admin_password: str | None = None,
-    sysprep_user_name: str | None = None,
-    sysprep_license_key: str | None = None,
-    sysprep_org_name: str | None = None,
-    sysprep_input_locale: str | None = None,
-    sysprep_system_locale: str | None = None,
-    sysprep_ui_language: str | None = None,
-    sysprep_user_locale: str | None = None,
-    sysprep_custom_script: str | None = None,
-    sysprep_timezone: str | None = None,
-    nic_name: str | None = None,
-    nic_boot_protocol: str | None = None,
-    nic_ip_address: str | None = None,
-    nic_netmask: str | None = None,
-    nic_gateway: str | None = None,
-    wait: bool = False,
-    timeout_seconds: int = 120,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name: Annotated[str, Field(description="Unique display name for the new virtual machine.")],
+    cluster: Annotated[str, Field(description="Target cluster name or UUID.")],
+    template: Annotated[
+        str, Field(description="Base template name or UUID (defaults to 'Blank').")
+    ] = "Blank",
+    memory_mb: Annotated[
+        int, Field(description="Allocated RAM in megabytes (defaults to 2048 MB).")
+    ] = 2048,
+    cpu_cores: Annotated[int, Field(description="Number of cores per socket (defaults to 1).")] = 1,
+    cpu_sockets: Annotated[int, Field(description="Number of sockets (defaults to 1).")] = 1,
+    description: Annotated[
+        str | None, Field(description="Optional comment or description.")
+    ] = None,
+    os_type: Annotated[
+        str | None,
+        Field(description="Operating system identifier (e.g. 'rhel_8x64', 'other_linux')."),
+    ] = None,
+    disk_size_gb: Annotated[
+        int | None, Field(description="Optional primary disk size in GB to create and attach.")
+    ] = None,
+    storage_domain: Annotated[
+        str | None, Field(description="Target storage domain for the primary disk (optional).")
+    ] = None,
+    network_profile: Annotated[
+        str | None,
+        Field(
+            description="Name or UUID of vNIC profile for primary network interface (e.g. 'ovirtmgmt')."
+        ),
+    ] = None,
+    cloud_init_hostname: Annotated[
+        str | None, Field(description="Hostname for Linux Cloud-Init guest.")
+    ] = None,
+    cloud_init_user: Annotated[
+        str | None, Field(description="Default username for Linux Cloud-Init.")
+    ] = None,
+    cloud_init_password: Annotated[
+        str | None, Field(description="Password / root password for Linux Cloud-Init.")
+    ] = None,
+    cloud_init_ssh_keys: Annotated[
+        str | None, Field(description="Authorized public SSH key(s) for authentication.")
+    ] = None,
+    cloud_init_script: Annotated[
+        str | None, Field(description="Custom user-data YAML script (e.g. #cloud-config...).")
+    ] = None,
+    cloud_init_dns_servers: Annotated[
+        str | None, Field(description="Space or comma-separated DNS server IPs.")
+    ] = None,
+    cloud_init_dns_search: Annotated[str | None, Field(description="DNS search domain.")] = None,
+    cloud_init_regenerate_ssh_keys: Annotated[
+        bool | None, Field(description="If True, regenerates SSH host keys on first boot.")
+    ] = None,
+    cloud_init_timezone: Annotated[
+        str | None,
+        Field(description="Timezone string for Linux guest (e.g. 'UTC', 'Europe/Budapest')."),
+    ] = None,
+    sysprep_domain: Annotated[
+        str | None, Field(description="Active Directory domain to join for Windows guest.")
+    ] = None,
+    sysprep_active_directory_ou: Annotated[
+        str | None, Field(description="Active Directory Organizational Unit.")
+    ] = None,
+    sysprep_admin_password: Annotated[
+        str | None, Field(description="Administrator password for Windows Sysprep.")
+    ] = None,
+    sysprep_user_name: Annotated[
+        str | None, Field(description="Username for Windows Sysprep.")
+    ] = None,
+    sysprep_license_key: Annotated[
+        str | None, Field(description="Windows product license key.")
+    ] = None,
+    sysprep_org_name: Annotated[
+        str | None, Field(description="Organization name for Windows Sysprep.")
+    ] = None,
+    sysprep_input_locale: Annotated[
+        str | None, Field(description="Windows input locale (e.g. 'en-US').")
+    ] = None,
+    sysprep_system_locale: Annotated[
+        str | None, Field(description="Windows system locale.")
+    ] = None,
+    sysprep_ui_language: Annotated[str | None, Field(description="Windows UI language.")] = None,
+    sysprep_user_locale: Annotated[str | None, Field(description="Windows user locale.")] = None,
+    sysprep_custom_script: Annotated[
+        str | None, Field(description="Custom unattend script or commands for Sysprep.")
+    ] = None,
+    sysprep_timezone: Annotated[
+        str | None, Field(description="Timezone string for Windows guest.")
+    ] = None,
+    nic_name: Annotated[
+        str | None, Field(description="Interface name to configure (defaults to 'eth0').")
+    ] = None,
+    nic_boot_protocol: Annotated[
+        str | None, Field(description="Network boot protocol ('dhcp', 'static', 'autoconf').")
+    ] = None,
+    nic_ip_address: Annotated[
+        str | None, Field(description="Static IPv4 address for guest.")
+    ] = None,
+    nic_netmask: Annotated[str | None, Field(description="Subnet mask for static IP.")] = None,
+    nic_gateway: Annotated[str | None, Field(description="Default gateway for static IP.")] = None,
+    wait: Annotated[
+        bool,
+        Field(
+            description="If True, waits synchronously until VM status is 'down' (fully provisioned/unlocked)."
+        ),
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 120,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validates VM parameters and dependencies without creating the VM."
+        ),
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
 ) -> VmCreateResult:
     """Create a new virtual machine."""
     return create_vm_tool(
@@ -900,36 +1223,86 @@ def ovirt_vm_create(
     ),
 )
 def ovirt_vm_initialization_set(
-    name_or_id: str,
-    clear: bool = False,
-    cloud_init_hostname: str | None = None,
-    cloud_init_user: str | None = None,
-    cloud_init_password: str | None = None,
-    cloud_init_ssh_keys: str | None = None,
-    cloud_init_script: str | None = None,
-    cloud_init_dns_servers: str | None = None,
-    cloud_init_dns_search: str | None = None,
-    cloud_init_regenerate_ssh_keys: bool | None = None,
-    cloud_init_timezone: str | None = None,
-    sysprep_domain: str | None = None,
-    sysprep_active_directory_ou: str | None = None,
-    sysprep_admin_password: str | None = None,
-    sysprep_user_name: str | None = None,
-    sysprep_license_key: str | None = None,
-    sysprep_org_name: str | None = None,
-    sysprep_input_locale: str | None = None,
-    sysprep_system_locale: str | None = None,
-    sysprep_ui_language: str | None = None,
-    sysprep_user_locale: str | None = None,
-    sysprep_custom_script: str | None = None,
-    sysprep_timezone: str | None = None,
-    nic_name: str | None = None,
-    nic_boot_protocol: str | None = None,
-    nic_ip_address: str | None = None,
-    nic_netmask: str | None = None,
-    nic_gateway: str | None = None,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    clear: Annotated[
+        bool, Field(description="If True, removes all initialization settings from the VM.")
+    ] = False,
+    cloud_init_hostname: Annotated[
+        str | None, Field(description="Hostname for Linux Cloud-Init guest.")
+    ] = None,
+    cloud_init_user: Annotated[
+        str | None, Field(description="Default username for Linux Cloud-Init.")
+    ] = None,
+    cloud_init_password: Annotated[
+        str | None, Field(description="Password / root password for Linux Cloud-Init.")
+    ] = None,
+    cloud_init_ssh_keys: Annotated[
+        str | None, Field(description="Authorized public SSH key(s) for authentication.")
+    ] = None,
+    cloud_init_script: Annotated[
+        str | None, Field(description="Custom user-data YAML script (e.g. #cloud-config...).")
+    ] = None,
+    cloud_init_dns_servers: Annotated[
+        str | None, Field(description="Space or comma-separated DNS server IPs.")
+    ] = None,
+    cloud_init_dns_search: Annotated[str | None, Field(description="DNS search domain.")] = None,
+    cloud_init_regenerate_ssh_keys: Annotated[
+        bool | None, Field(description="If True, regenerates SSH host keys on first boot.")
+    ] = None,
+    cloud_init_timezone: Annotated[
+        str | None,
+        Field(description="Timezone string for Linux guest (e.g. 'UTC', 'Europe/Budapest')."),
+    ] = None,
+    sysprep_domain: Annotated[
+        str | None, Field(description="Active Directory domain to join for Windows guest.")
+    ] = None,
+    sysprep_active_directory_ou: Annotated[
+        str | None, Field(description="Active Directory Organizational Unit.")
+    ] = None,
+    sysprep_admin_password: Annotated[
+        str | None, Field(description="Administrator password for Windows Sysprep.")
+    ] = None,
+    sysprep_user_name: Annotated[
+        str | None, Field(description="Username for Windows Sysprep.")
+    ] = None,
+    sysprep_license_key: Annotated[
+        str | None, Field(description="Windows product license key.")
+    ] = None,
+    sysprep_org_name: Annotated[
+        str | None, Field(description="Organization name for Windows Sysprep.")
+    ] = None,
+    sysprep_input_locale: Annotated[
+        str | None, Field(description="Windows input locale (e.g. 'en-US').")
+    ] = None,
+    sysprep_system_locale: Annotated[
+        str | None, Field(description="Windows system locale.")
+    ] = None,
+    sysprep_ui_language: Annotated[str | None, Field(description="Windows UI language.")] = None,
+    sysprep_user_locale: Annotated[str | None, Field(description="Windows user locale.")] = None,
+    sysprep_custom_script: Annotated[
+        str | None, Field(description="Custom unattend script or commands for Sysprep.")
+    ] = None,
+    sysprep_timezone: Annotated[
+        str | None, Field(description="Timezone string for Windows guest.")
+    ] = None,
+    nic_name: Annotated[
+        str | None, Field(description="Interface name to configure (defaults to 'eth0').")
+    ] = None,
+    nic_boot_protocol: Annotated[
+        str | None, Field(description="Network boot protocol ('dhcp', 'static', 'autoconf').")
+    ] = None,
+    nic_ip_address: Annotated[
+        str | None, Field(description="Static IPv4 address for guest.")
+    ] = None,
+    nic_netmask: Annotated[str | None, Field(description="Subnet mask for static IP.")] = None,
+    nic_gateway: Annotated[str | None, Field(description="Default gateway for static IP.")] = None,
+    dry_run: Annotated[
+        bool, Field(description="If True, simulates changes without writing to oVirt.")
+    ] = False,
+    confirm: Annotated[
+        bool,
+        Field(description="Confirmation flag required in Safe Mode when clearing initialization."),
+    ] = False,
 ) -> VmInitializationResult:
     """Configure or clear guest initialization (Cloud-Init / Sysprep) on a virtual machine."""
     return set_vm_initialization_tool(
@@ -971,7 +1344,7 @@ def ovirt_vm_initialization_set(
     description="Retrieve guest initialization settings (Cloud-Init / Sysprep) configured on a virtual machine.",
 )
 def ovirt_vm_initialization_get(
-    name_or_id: str,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
 ) -> VmInitializationInfo:
     """Get VM initialization configuration."""
     return get_vm_initialization_tool(name_or_id=name_or_id)
@@ -987,13 +1360,35 @@ def ovirt_vm_initialization_get(
     ),
 )
 def ovirt_vm_delete(
-    name_or_id: str,
-    detach_only: bool = False,
-    force: bool = False,
-    confirm: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 60,
-    dry_run: bool = False,
+    name_or_id: Annotated[
+        str, Field(description="Display name or UUID of the virtual machine to remove.")
+    ],
+    detach_only: Annotated[
+        bool,
+        Field(
+            description="If True, attached virtual disks are detached and kept in storage domains rather than deleted."
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        Field(
+            description="If True, forces stop if VM is up, and forces removal of locked or protected disks."
+        ),
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    wait: Annotated[
+        bool,
+        Field(description="If True, waits synchronously until the VM is removed from inventory."),
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 60,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, simulates deletion and validates state without removing the virtual machine."
+        ),
+    ] = False,
 ) -> VmDeleteResult:
     """Delete a virtual machine."""
     return delete_vm_tool(
@@ -1016,13 +1411,28 @@ def ovirt_vm_delete(
     ),
 )
 def ovirt_vm_migrate(
-    name_or_id: str,
-    target_host: str | None = None,
-    force: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 120,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    target_host: Annotated[
+        str | None,
+        Field(
+            description="Destination physical host name or UUID. If omitted, engine automatically selects best host."
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        Field(description="If True, forces migration even if VM is configured as non-migratable."),
+    ] = False,
+    wait: Annotated[
+        bool, Field(description="If True, blocks synchronously until migration is complete.")
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 120,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, verifies preconditions and simulates migration without moving the virtual machine."
+        ),
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
 ) -> VmMigrateResult:
     """Migrate a running VM to another physical host."""
     return migrate_vm_tool(
@@ -1045,10 +1455,12 @@ def ovirt_vm_migrate(
     ),
 )
 def ovirt_vm_pin(
-    name_or_id: str,
-    host: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    host: Annotated[str, Field(description="Target physical host name or UUID to pin the VM to.")],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates host and VM preconditions without pinning.")
+    ] = False,
 ) -> VmPinResult:
     """Pin a VM to a designated hypervisor host."""
     return pin_vm_tool(name_or_id=name_or_id, host=host, confirm=confirm, dry_run=dry_run)
@@ -1063,9 +1475,12 @@ def ovirt_vm_pin(
     ),
 )
 def ovirt_vm_unpin(
-    name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
+    dry_run: Annotated[
+        bool,
+        Field(description="If True, validates preconditions without modifying placement policy."),
+    ] = False,
 ) -> VmPinResult:
     """Unpin a VM, restoring cluster-wide migratability."""
     return unpin_vm_tool(name_or_id=name_or_id, confirm=confirm, dry_run=dry_run)
@@ -1078,7 +1493,9 @@ def ovirt_vm_unpin(
         "status (ok, locked, in_preview), type, creation timestamp, and memory state."
     ),
 )
-def ovirt_vm_snapshot_list(name_or_id: str) -> list[VmSnapshotInfo]:
+def ovirt_vm_snapshot_list(
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+) -> list[VmSnapshotInfo]:
     """List snapshots for a virtual machine."""
     return list_vm_snapshots_tool(name_or_id=name_or_id)
 
@@ -1094,13 +1511,27 @@ def ovirt_vm_snapshot_list(name_or_id: str) -> list[VmSnapshotInfo]:
     ),
 )
 def ovirt_vm_snapshot_create(
-    name_or_id: str,
-    description: str,
-    persist_memory: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 180,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    description: Annotated[
+        str, Field(description="Informative description or label for the snapshot.")
+    ],
+    persist_memory: Annotated[
+        bool, Field(description="If True, saves running RAM state along with disk state.")
+    ] = False,
+    wait: Annotated[
+        bool,
+        Field(
+            description="If True, blocks synchronously until snapshot creation completes and reaches 'ok' status."
+        ),
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 180,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, simulates snapshot creation without altering VM disks or memory."
+        ),
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
 ) -> VmSnapshotResult:
     """Create a point-in-time snapshot of a VM."""
     return create_vm_snapshot_tool(
@@ -1125,13 +1556,30 @@ def ovirt_vm_snapshot_create(
     ),
 )
 def ovirt_vm_snapshot_restore(
-    name_or_id: str,
-    snapshot_id: str,
-    restore_memory: bool = False,
-    confirm: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 180,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    snapshot_id: Annotated[str, Field(description="UUID of the snapshot to restore.")],
+    restore_memory: Annotated[
+        bool,
+        Field(
+            description="If True, restores the saved guest RAM memory state (requires a snapshot created with persist_memory=True)."
+        ),
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    wait: Annotated[
+        bool,
+        Field(
+            description="If True, blocks synchronously until restore completes and VM status is 'down'."
+        ),
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 180,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validates VM state and snapshot eligibility without reverting."
+        ),
+    ] = False,
 ) -> VmSnapshotResult:
     """Restore a VM to a specified snapshot."""
     return restore_vm_snapshot_tool(
@@ -1156,13 +1604,27 @@ def ovirt_vm_snapshot_restore(
     ),
 )
 def ovirt_vm_snapshot_preview(
-    name_or_id: str,
-    snapshot_id: str,
-    restore_memory: bool = False,
-    confirm: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 180,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    snapshot_id: Annotated[str, Field(description="UUID of the snapshot to preview.")],
+    restore_memory: Annotated[
+        bool,
+        Field(
+            description="If True, boots / resumes the VM directly from the saved RAM memory state."
+        ),
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    wait: Annotated[
+        bool,
+        Field(
+            description="If True, blocks synchronously until snapshot reaches 'in_preview' status."
+        ),
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 180,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without previewing the snapshot.")
+    ] = False,
 ) -> VmSnapshotResult:
     """Preview a snapshot on a virtual machine."""
     return preview_vm_snapshot_tool(
@@ -1184,11 +1646,17 @@ def ovirt_vm_snapshot_preview(
     ),
 )
 def ovirt_vm_snapshot_commit(
-    name_or_id: str,
-    confirm: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 180,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    wait: Annotated[
+        bool, Field(description="If True, blocks until the preview is fully committed.")
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 180,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without committing the snapshot.")
+    ] = False,
 ) -> VmSnapshotResult:
     """Commit the active snapshot preview."""
     return commit_vm_snapshot_tool(
@@ -1209,11 +1677,17 @@ def ovirt_vm_snapshot_commit(
     ),
 )
 def ovirt_vm_snapshot_undo(
-    name_or_id: str,
-    confirm: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 180,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    wait: Annotated[
+        bool, Field(description="If True, blocks until the preview is completely undone.")
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 180,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without undoing the preview.")
+    ] = False,
 ) -> VmSnapshotResult:
     """Undo the active snapshot preview."""
     return undo_vm_snapshot_tool(
@@ -1235,12 +1709,21 @@ def ovirt_vm_snapshot_undo(
     ),
 )
 def ovirt_vm_snapshot_delete(
-    name_or_id: str,
-    snapshot_id: str,
-    confirm: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 180,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    snapshot_id: Annotated[str, Field(description="UUID of the snapshot to delete.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    wait: Annotated[
+        bool,
+        Field(
+            description="If True, blocks synchronously until snapshot is removed and consolidation completes."
+        ),
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 180,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates snapshot existence without deleting.")
+    ] = False,
 ) -> VmSnapshotResult:
     """Delete a snapshot and consolidate disk deltas."""
     return delete_vm_snapshot_tool(
@@ -1260,7 +1743,9 @@ def ovirt_vm_snapshot_delete(
         "Returns CD-ROM device UUIDs, attached ISO file names, and empty state."
     ),
 )
-def ovirt_vm_cdrom_list(name_or_id: str) -> list[VmCdromInfo]:
+def ovirt_vm_cdrom_list(
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+) -> list[VmCdromInfo]:
     """List virtual CD-ROM drives and mounted media for a VM."""
     return list_vm_cdroms_tool(name_or_id=name_or_id)
 
@@ -1275,12 +1760,31 @@ def ovirt_vm_cdrom_list(name_or_id: str) -> list[VmCdromInfo]:
     ),
 )
 def ovirt_vm_iso_attach(
-    name_or_id: str,
-    iso_file: str,
-    cdrom_id: str | None = None,
-    current: bool | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    iso_file: Annotated[
+        str,
+        Field(
+            description="Name of the ISO file in the active ISO storage domain (e.g. 'boot.iso')."
+        ),
+    ],
+    cdrom_id: Annotated[
+        str | None,
+        Field(
+            description="Specific CD-ROM device UUID. If omitted, the first available drive is used."
+        ),
+    ] = None,
+    current: Annotated[
+        bool | None,
+        Field(
+            description="If True, applies media change to currently running VM (hot-swap). If False, applies only to persistent configuration for next boot. If None (default), automatically applies to both live and persistent when VM is up."
+        ),
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate CD-ROM attachment without changing VM media.")
+    ] = False,
 ) -> VmCdromResult:
     """Attach an ISO file to a VM's CD-ROM drive."""
     return attach_vm_iso_tool(
@@ -1302,11 +1806,25 @@ def ovirt_vm_iso_attach(
     ),
 )
 def ovirt_vm_iso_eject(
-    name_or_id: str,
-    cdrom_id: str | None = None,
-    current: bool | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    cdrom_id: Annotated[
+        str | None,
+        Field(
+            description="Specific CD-ROM device UUID. If omitted, the first available drive is used."
+        ),
+    ] = None,
+    current: Annotated[
+        bool | None,
+        Field(
+            description="If True, applies media eject to currently running VM (hot-eject). If False, applies only to persistent configuration. If None (default), automatically applies to both live and persistent when VM is up."
+        ),
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate CD-ROM ejection without changing VM media.")
+    ] = False,
 ) -> VmCdromResult:
     """Eject ISO media from a VM's CD-ROM drive."""
     return eject_vm_iso_tool(
@@ -1326,7 +1844,12 @@ def ovirt_vm_iso_eject(
     ),
 )
 def ovirt_storage_iso_list(
-    storage_domain: str | None = None,
+    storage_domain: Annotated[
+        str | None,
+        Field(
+            description="Optional name or UUID of a specific storage domain to search. If omitted, queries all active ISO storage domains."
+        ),
+    ] = None,
 ) -> list[IsoFileInfo]:
     """List available ISO image files in ISO storage domains."""
     return list_storage_isos_tool(storage_domain=storage_domain)
@@ -1340,9 +1863,17 @@ def ovirt_storage_iso_list(
     ),
 )
 def ovirt_disk_list(
-    storage_domain: str | None = None,
-    search: str | None = None,
-    vm_name_or_id: str | None = None,
+    storage_domain: Annotated[
+        str | None, Field(description="Optional storage domain name or UUID to filter disks.")
+    ] = None,
+    search: Annotated[
+        str | None,
+        Field(description="Optional oVirt search query (e.g. 'status=ok', 'name=data*')."),
+    ] = None,
+    vm_name_or_id: Annotated[
+        str | None,
+        Field(description="Optional VM name or UUID to filter disks attached to a specific VM."),
+    ] = None,
 ) -> list[DiskDetail]:
     """List virtual disks in the oVirt / OLVM environment."""
     return list_disks_tool(
@@ -1361,14 +1892,26 @@ def ovirt_disk_list(
     ),
 )
 def ovirt_disk_attach(
-    name_or_id: str,
-    disk_id: str,
-    interface: str = "virtio",
-    bootable: bool = False,
-    active: bool = True,
-    read_only: bool = False,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    disk_id: Annotated[str, Field(description="UUID of the existing floating disk.")],
+    interface: Annotated[
+        str, Field(description="Interface type ('virtio', 'virtio_scsi', 'sata', 'ide').")
+    ] = "virtio",
+    bootable: Annotated[
+        bool, Field(description="Whether to mark this disk as the primary bootable device.")
+    ] = False,
+    active: Annotated[
+        bool, Field(description="Whether to activate (plug) the disk immediately.")
+    ] = True,
+    read_only: Annotated[
+        bool, Field(description="Whether to mount the disk as read-only.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates attachment eligibility without executing.")
+    ] = False,
 ) -> VmDiskAttachmentResult:
     """Attach an existing disk to a virtual machine."""
     return attach_disk_tool(
@@ -1392,12 +1935,18 @@ def ovirt_disk_attach(
     ),
 )
 def ovirt_disk_detach(
-    name_or_id: str,
-    disk_id: str,
-    confirm: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 60,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    disk_id: Annotated[str, Field(description="UUID of the disk to detach.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    wait: Annotated[
+        bool, Field(description="If True, blocks until the disk is confirmed detached from the VM.")
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 60,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates detachment eligibility without executing.")
+    ] = False,
 ) -> VmDiskAttachmentResult:
     """Detach a virtual disk from a virtual machine."""
     return detach_disk_tool(
@@ -1419,18 +1968,35 @@ def ovirt_disk_detach(
     ),
 )
 def ovirt_disk_create(
-    size_gb: int,
-    storage_domain: str,
-    disk_name: str | None = None,
-    disk_format: str = "cow",
-    vm_name_or_id: str | None = None,
-    interface: str = "virtio",
-    bootable: bool = False,
-    active: bool = True,
-    wait: bool = False,
-    timeout_seconds: int = 120,
-    confirm: bool = False,
-    dry_run: bool = False,
+    size_gb: Annotated[int, Field(description="Provisioned disk capacity in gigabytes.")],
+    storage_domain: Annotated[str, Field(description="Name or UUID of target storage domain.")],
+    disk_name: Annotated[str | None, Field(description="Optional disk alias/name.")] = None,
+    disk_format: Annotated[
+        str, Field(description="'cow' (QCOW2 thin-provisioned) or 'raw'.")
+    ] = "cow",
+    vm_name_or_id: Annotated[
+        str | None, Field(description="Optional VM name or UUID to attach to.")
+    ] = None,
+    interface: Annotated[
+        str, Field(description="'virtio', 'virtio_scsi', 'sata', 'ide' (if attaching to VM).")
+    ] = "virtio",
+    bootable: Annotated[
+        bool, Field(description="Whether to mark the disk as bootable (if attaching to VM).")
+    ] = False,
+    active: Annotated[
+        bool, Field(description="Whether to activate/plug immediately (if attaching to VM).")
+    ] = True,
+    wait: Annotated[
+        bool,
+        Field(description="If True, blocks until disk creation finishes and reaches 'ok' status."),
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 120,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates configuration without creating disk.")
+    ] = False,
 ) -> DiskCreateResult | VmDiskAttachmentResult:
     """Create a virtual disk (floating or attached to a virtual machine)."""
     return create_disk_tool(
@@ -1459,10 +2025,19 @@ def ovirt_disk_create(
     ),
 )
 def ovirt_disk_resize(
-    disk_id: str,
-    size_gb: int,
-    confirm: bool = False,
-    dry_run: bool = False,
+    disk_id: Annotated[str, Field(description="UUID of the virtual disk to resize.")],
+    size_gb: Annotated[
+        int,
+        Field(
+            description="New total provisioned capacity in gigabytes (must be strictly larger than current size)."
+        ),
+    ],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates target size without extending the disk.")
+    ] = False,
 ) -> DiskResizeResult:
     """Expand the provisioned capacity of a virtual disk."""
     return resize_disk_tool(
@@ -1483,12 +2058,25 @@ def ovirt_disk_resize(
     ),
 )
 def ovirt_disk_move(
-    disk_name_or_id: str,
-    storage_domain_name_or_id: str,
-    wait: bool = True,
-    timeout: int = 300,
-    confirm: bool = False,
-    dry_run: bool = False,
+    disk_name_or_id: Annotated[
+        str, Field(description="Name or UUID of the virtual disk to migrate.")
+    ],
+    storage_domain_name_or_id: Annotated[
+        str, Field(description="Target Storage Domain name or UUID.")
+    ],
+    wait: Annotated[
+        bool, Field(description="Whether to synchronously wait for the migration to complete.")
+    ] = True,
+    timeout: Annotated[
+        int, Field(description="Maximum time in seconds to wait for migration.")
+    ] = 300,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(description="If True, validates storage domain target without initiating migration."),
+    ] = False,
 ) -> DiskOperationResult:
     """Move a virtual disk to a different Storage Domain."""
     return move_disk_tool(
@@ -1510,13 +2098,25 @@ def ovirt_disk_move(
     ),
 )
 def ovirt_disk_copy(
-    disk_name_or_id: str,
-    storage_domain_name_or_id: str,
-    new_alias: str | None = None,
-    wait: bool = True,
-    timeout: int = 300,
-    confirm: bool = False,
-    dry_run: bool = False,
+    disk_name_or_id: Annotated[
+        str, Field(description="Name or UUID of the virtual disk to clone.")
+    ],
+    storage_domain_name_or_id: Annotated[
+        str, Field(description="Target Storage Domain name or UUID.")
+    ],
+    new_alias: Annotated[
+        str | None, Field(description="Optional new display name / alias for the copied disk.")
+    ] = None,
+    wait: Annotated[
+        bool, Field(description="Whether to synchronously wait for the copy to complete.")
+    ] = True,
+    timeout: Annotated[int, Field(description="Maximum wait time in seconds.")] = 300,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates copy eligibility without executing.")
+    ] = False,
 ) -> DiskOperationResult:
     """Clone a virtual disk to a target Storage Domain."""
     return copy_disk_tool(
@@ -1540,11 +2140,20 @@ def ovirt_disk_copy(
     ),
 )
 def ovirt_disk_sparsify(
-    disk_name_or_id: str,
-    wait: bool = True,
-    timeout: int = 300,
-    confirm: bool = False,
-    dry_run: bool = False,
+    disk_name_or_id: Annotated[
+        str, Field(description="Name or UUID of the virtual disk to sparsify.")
+    ],
+    wait: Annotated[
+        bool, Field(description="Whether to synchronously wait for the operation to complete.")
+    ] = True,
+    timeout: Annotated[int, Field(description="Maximum wait time in seconds.")] = 300,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(description="If True, validates disk eligibility (raw format) without sparsifying."),
+    ] = False,
 ) -> DiskOperationResult:
     """Reclaim zeroed space from a thin-provisioned virtual disk."""
     return sparsify_disk_tool(
@@ -1564,11 +2173,19 @@ def ovirt_disk_sparsify(
     ),
 )
 def ovirt_disk_reduce(
-    disk_name_or_id: str,
-    wait: bool = True,
-    timeout: int = 300,
-    dry_run: bool = False,
-    confirm: bool = False,
+    disk_name_or_id: Annotated[
+        str, Field(description="Name or UUID of the virtual disk to reduce.")
+    ],
+    wait: Annotated[
+        bool, Field(description="Whether to synchronously wait for the operation to complete.")
+    ] = True,
+    timeout: Annotated[int, Field(description="Maximum wait time in seconds.")] = 300,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> DiskOperationResult:
     """Reduce underlying volume allocation for a thin-provisioned disk."""
     return reduce_disk_tool(
@@ -1588,7 +2205,9 @@ def ovirt_disk_reduce(
         "plugged state, linked state, and associated vNIC profile."
     ),
 )
-def ovirt_vm_nic_list(name_or_id: str) -> list[VmNicDetail]:
+def ovirt_vm_nic_list(
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+) -> list[VmNicDetail]:
     """List virtual network interface cards (vNICs) for a virtual machine."""
     return list_vm_nics_tool(name_or_id=name_or_id)
 
@@ -1602,14 +2221,24 @@ def ovirt_vm_nic_list(name_or_id: str) -> list[VmNicDetail]:
     ),
 )
 def ovirt_vm_nic_add(
-    name_or_id: str,
-    name: str,
-    profile: str,
-    interface: str = "virtio",
-    plugged: bool = True,
-    linked: bool = True,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    name: Annotated[str, Field(description="Name for the new vNIC (e.g. 'nic1', 'nic2', 'eth0').")],
+    profile: Annotated[
+        str, Field(description="Name or UUID of the vNIC profile (e.g. 'ovirtmgmt').")
+    ],
+    interface: Annotated[
+        str, Field(description="NIC model interface ('virtio', 'e1000', 'rtl8139_virtio').")
+    ] = "virtio",
+    plugged: Annotated[
+        bool, Field(description="Whether the vNIC is plugged into the VM slot immediately.")
+    ] = True,
+    linked: Annotated[bool, Field(description="Whether network link is connected (up).")] = True,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate vNIC addition without creating it.")
+    ] = False,
 ) -> VmNicResult:
     """Add a new vNIC to a virtual machine."""
     return add_vm_nic_tool(
@@ -1634,10 +2263,16 @@ def ovirt_vm_nic_add(
     ),
 )
 def ovirt_vm_nic_remove(
-    name_or_id: str,
-    nic_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    nic_name_or_id: Annotated[
+        str, Field(description="Display name or UUID of the vNIC to remove.")
+    ],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate vNIC removal without deleting it.")
+    ] = False,
 ) -> VmNicResult:
     """Remove a vNIC from a virtual machine."""
     return remove_vm_nic_tool(
@@ -1656,7 +2291,9 @@ def ovirt_vm_nic_remove(
     ),
 )
 def ovirt_network_profile_list(
-    network: str | None = None,
+    network: Annotated[
+        str | None, Field(description="Optional network name or UUID to filter vNIC profiles.")
+    ] = None,
 ) -> list[VnicProfileInfo]:
     """List available vNIC profiles in the oVirt / OLVM environment."""
     return list_vnic_profiles_tool(network=network)
@@ -1672,22 +2309,58 @@ def ovirt_network_profile_list(
     ),
 )
 def ovirt_vm_update(
-    name_or_id: str,
-    name: str | None = None,
-    description: str | None = None,
-    comment: str | None = None,
-    memory_mb: int | None = None,
-    memory_guaranteed_mb: int | None = None,
-    memory_max_mb: int | None = None,
-    cpu_cores: int | None = None,
-    cpu_sockets: int | None = None,
-    cpu_threads: int | None = None,
-    custom_cpu_model: str | None = None,
-    ha_enabled: bool | None = None,
-    delete_protected: bool | None = None,
-    cluster: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    name: Annotated[
+        str | None, Field(description="Optional new display name for the virtual machine.")
+    ] = None,
+    description: Annotated[str | None, Field(description="New description for the VM.")] = None,
+    comment: Annotated[str | None, Field(description="Optional administrative comment.")] = None,
+    memory_mb: Annotated[
+        int | None, Field(description="New RAM memory allocation in megabytes.")
+    ] = None,
+    memory_guaranteed_mb: Annotated[
+        int | None,
+        Field(
+            description="Minimum guaranteed physical RAM allocation in megabytes (ballooning floor)."
+        ),
+    ] = None,
+    memory_max_mb: Annotated[
+        int | None,
+        Field(
+            description="Maximum physical RAM allocation ceiling in megabytes (memory hotplug limit)."
+        ),
+    ] = None,
+    cpu_cores: Annotated[int | None, Field(description="Number of CPU cores per socket.")] = None,
+    cpu_sockets: Annotated[int | None, Field(description="Number of CPU sockets.")] = None,
+    cpu_threads: Annotated[int | None, Field(description="Number of threads per CPU core.")] = None,
+    custom_cpu_model: Annotated[
+        str | None, Field(description="Custom CPU model name override.")
+    ] = None,
+    ha_enabled: Annotated[
+        bool | None, Field(description="Enable or disable High Availability failover for this VM.")
+    ] = None,
+    delete_protected: Annotated[
+        bool | None,
+        Field(description="Enable or disable protection against accidental VM deletion."),
+    ] = None,
+    cluster: Annotated[
+        str | None,
+        Field(
+            description="Target cluster name or UUID to migrate/move the VM to (requires VM to be down)."
+        ),
+    ] = None,
+    confirm: Annotated[
+        bool,
+        Field(
+            description="Confirmation flag required in Safe Mode when modifying compute hardware."
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validates update parameters and preconditions without modifying the VM."
+        ),
+    ] = False,
 ) -> VmUpdateResult:
     """Update virtual machine resources or configuration."""
     return update_vm_tool(
@@ -1718,7 +2391,7 @@ def ovirt_vm_update(
     ),
 )
 def ovirt_vm_graphics_consoles(
-    name_or_id: str,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
 ) -> list[VmGraphicsConsoleInfo]:
     """List graphical consoles for a virtual machine."""
     return list_vm_graphics_consoles_tool(name_or_id=name_or_id)
@@ -1732,8 +2405,10 @@ def ovirt_vm_graphics_consoles(
     ),
 )
 def ovirt_vm_ticket(
-    name_or_id: str,
-    expiry_seconds: int = 120,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    expiry_seconds: Annotated[
+        int, Field(description="Ticket validity lifespan in seconds (default: 120s).")
+    ] = 120,
 ) -> VmConsoleTicket:
     """Generate a graphical console access ticket."""
     return get_vm_console_ticket_tool(
@@ -1751,9 +2426,16 @@ def ovirt_vm_ticket(
     ),
 )
 def ovirt_vm_console_file(
-    name_or_id: str,
-    protocol: str | None = None,
-    expiry_seconds: int = 120,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual machine.")],
+    protocol: Annotated[
+        str | None,
+        Field(
+            description="Optional preferred graphics protocol ('spice' or 'vnc'). If None, selects first active console."
+        ),
+    ] = None,
+    expiry_seconds: Annotated[
+        int, Field(description="Ticket validity lifespan in seconds (default: 120s).")
+    ] = 120,
 ) -> VmConsoleFileInfo:
     """Generate a Virt-Viewer .vv configuration file for graphical console access."""
     return get_vm_console_file_tool(
@@ -1775,8 +2457,13 @@ def ovirt_vm_console_file(
     ),
 )
 def ovirt_host_list(
-    cluster: str | None = None,
-    status: str | None = None,
+    cluster: Annotated[
+        str | None, Field(description="Optional cluster name or UUID filter.")
+    ] = None,
+    status: Annotated[
+        str | None,
+        Field(description="Optional host status filter (e.g. 'up', 'maintenance', 'down')."),
+    ] = None,
 ) -> list[HostSummary]:
     """List hypervisor hosts in the cluster/environment."""
     return list_hosts_tool(cluster=cluster, status=status)
@@ -1789,7 +2476,9 @@ def ovirt_host_list(
         "power management (fencing) configuration, and device counts for a hypervisor host."
     ),
 )
-def ovirt_host_get(name_or_id: str) -> HostDetail:
+def ovirt_host_get(
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+) -> HostDetail:
     """Retrieve full configuration and state of a single hypervisor host."""
     return get_host_tool(name_or_id=name_or_id)
 
@@ -1802,7 +2491,9 @@ def ovirt_host_get(name_or_id: str) -> HostDetail:
         "swap space, active VM count, and host boot time."
     ),
 )
-def ovirt_host_stats(name_or_id: str) -> HostStats:
+def ovirt_host_stats(
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+) -> HostStats:
     """Retrieve real-time telemetry statistics for a hypervisor host."""
     return get_host_stats_tool(name_or_id=name_or_id)
 
@@ -1820,12 +2511,27 @@ def ovirt_host_stats(name_or_id: str) -> HostStats:
     ),
 )
 def ovirt_host_maintenance(
-    name_or_id: str,
-    stop_pinned_vms: bool = False,
-    confirm: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 300,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    stop_pinned_vms: Annotated[
+        bool,
+        Field(description="If True, allows oVirt to stop/shut down non-migratable pinned VMs."),
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    wait: Annotated[
+        bool,
+        Field(
+            description="If True, blocks until the host reaches 'maintenance' status and active VMs = 0."
+        ),
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum wait duration.")] = 300,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validates preconditions and simulates maintenance migration without deactivating the host."
+        ),
+    ] = False,
 ) -> HostLifecycleResult:
     """Place a hypervisor host into maintenance mode."""
     return maintenance_host_tool(
@@ -1848,11 +2554,18 @@ def ovirt_host_maintenance(
     ),
 )
 def ovirt_host_activate(
-    name_or_id: str,
-    wait: bool = False,
-    timeout_seconds: int = 180,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    wait: Annotated[
+        bool, Field(description="If True, blocks until the host reaches active 'up' status.")
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum wait duration.")] = 180,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(description="If True, simulates host activation without changing operational state."),
+    ] = False,
 ) -> HostLifecycleResult:
     """Activate a hypervisor host back to active 'up' status."""
     return activate_host_tool(
@@ -1878,11 +2591,24 @@ def ovirt_host_activate(
     ),
 )
 def ovirt_host_restart(
-    name_or_id: str,
-    confirm: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 300,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    confirm: Annotated[
+        bool,
+        Field(description="Explicit confirmation flag required in Safe Mode (MCP_SAFE_MODE=true)."),
+    ] = False,
+    wait: Annotated[
+        bool,
+        Field(
+            description="If True, blocks until the host finishes rebooting and returns to maintenance or up."
+        ),
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum wait duration.")] = 300,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validates enterprise safety gates and simulates reboot without executing fence action."
+        ),
+    ] = False,
 ) -> HostLifecycleResult:
     """Restart / reboot a hypervisor host via out-of-band power management."""
     return restart_host_tool(
@@ -1910,11 +2636,21 @@ def ovirt_host_restart(
     ),
 )
 def ovirt_host_stop(
-    name_or_id: str,
-    confirm: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 300,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    confirm: Annotated[
+        bool,
+        Field(description="Explicit confirmation flag required in Safe Mode (MCP_SAFE_MODE=true)."),
+    ] = False,
+    wait: Annotated[
+        bool, Field(description="If True, blocks until the host reaches down/offline state.")
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum wait duration.")] = 300,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validates safety gates and previews stop without executing fence action."
+        ),
+    ] = False,
 ) -> HostLifecycleResult:
     """Stop / power off a hypervisor host via power management fencing."""
     return stop_host_tool(
@@ -1936,11 +2672,24 @@ def ovirt_host_stop(
     ),
 )
 def ovirt_host_start(
-    name_or_id: str,
-    confirm: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 300,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    confirm: Annotated[
+        bool,
+        Field(description="Explicit confirmation flag required in Safe Mode (MCP_SAFE_MODE=true)."),
+    ] = False,
+    wait: Annotated[
+        bool,
+        Field(
+            description="If True, blocks until the host reaches active 'up' or 'maintenance' status."
+        ),
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum wait duration.")] = 300,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validates gates and previews start without executing fence action."
+        ),
+    ] = False,
 ) -> HostLifecycleResult:
     """Power on a stopped hypervisor host via power management fencing."""
     return start_host_tool(
@@ -1960,7 +2709,9 @@ def ovirt_host_start(
         "Performs a non-disruptive status probe against configured fence agents via proxy host."
     ),
 )
-def ovirt_host_fence_test(name_or_id: str) -> HostFenceTestResult:
+def ovirt_host_fence_test(
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+) -> HostFenceTestResult:
     """Test out-of-band power management connectivity and power status."""
     return probe_host_fence_tool(name_or_id=name_or_id)
 
@@ -1974,12 +2725,24 @@ def ovirt_host_fence_test(name_or_id: str) -> HostFenceTestResult:
     ),
 )
 def ovirt_host_power_management_update(
-    name_or_id: str,
-    enabled: bool | None = None,
-    automatic_pm_enabled: bool | None = None,
-    kdump_detection: bool | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    enabled: Annotated[
+        bool | None, Field(description="Whether to enable or disable power management.")
+    ] = None,
+    automatic_pm_enabled: Annotated[
+        bool | None,
+        Field(description="Whether the engine automatically fences the host on failure."),
+    ] = None,
+    kdump_detection: Annotated[
+        bool | None,
+        Field(description="Whether kdump detection prevents fencing during kernel dump."),
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, simulates configuration changes without saving.")
+    ] = False,
 ) -> HostPowerManagementResult:
     """Update host power management configuration."""
     return update_host_power_management_tool(
@@ -1996,7 +2759,9 @@ def ovirt_host_power_management_update(
     name="ovirt_host_fence_agent_list",
     description="List all out-of-band power management fence agents configured for a hypervisor host.",
 )
-def ovirt_host_fence_agent_list(name_or_id: str) -> list[FenceAgentInfo]:
+def ovirt_host_fence_agent_list(
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+) -> list[FenceAgentInfo]:
     """List fence agents configured for a host."""
     return list_host_fence_agents_tool(name_or_id=name_or_id)
 
@@ -2009,18 +2774,35 @@ def ovirt_host_fence_agent_list(name_or_id: str) -> list[FenceAgentInfo]:
     ),
 )
 def ovirt_host_fence_agent_create(
-    name_or_id: str,
-    type: str,
-    address: str,
-    username: str,
-    password: str,
-    order: int = 1,
-    port: int | None = None,
-    options: str | None = None,
-    concurrent: bool = False,
-    encrypt_options: bool = False,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    type: Annotated[
+        str,
+        Field(description="Agent type (e.g. 'ipmilan', 'drac7', 'ilo4', 'apc', 'fence_vmware')."),
+    ],
+    address: Annotated[
+        str, Field(description="IP address or FQDN of the BMC / management controller.")
+    ],
+    username: Annotated[str, Field(description="Management controller username.")],
+    password: Annotated[str, Field(description="Management controller password.")],
+    order: Annotated[
+        int, Field(description="Priority order (1 for primary, 2 for secondary).")
+    ] = 1,
+    port: Annotated[int | None, Field(description="Management port (e.g. 623 for IPMI).")] = None,
+    options: Annotated[
+        str | None, Field(description="Custom options (e.g. 'lanplus=1', 'slot=7').")
+    ] = None,
+    concurrent: Annotated[
+        bool, Field(description="Whether this agent executes concurrently with others.")
+    ] = False,
+    encrypt_options: Annotated[
+        bool, Field(description="Whether agent options should be encrypted.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, simulates addition without persisting.")
+    ] = False,
 ) -> FenceAgentResult:
     """Add a new fence agent to a host."""
     return create_host_fence_agent_tool(
@@ -2048,10 +2830,14 @@ def ovirt_host_fence_agent_create(
     ),
 )
 def ovirt_host_fence_agent_delete(
-    name_or_id: str,
-    agent_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    agent_id: Annotated[str, Field(description="UUID of the fence agent to delete.")],
+    confirm: Annotated[
+        bool, Field(description="Explicit confirmation required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, simulates removal without executing.")
+    ] = False,
 ) -> FenceAgentResult:
     """Delete a fence agent from a host."""
     return delete_host_fence_agent_tool(
@@ -2070,7 +2856,9 @@ def ovirt_host_fence_agent_delete(
         "returns whether updates are available (update_available)."
     ),
 )
-def ovirt_host_upgrade_check(name_or_id: str) -> HostUpgradeCheckResult:
+def ovirt_host_upgrade_check(
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+) -> HostUpgradeCheckResult:
     """Check for operating system or package updates on a hypervisor host."""
     return upgrade_check_host_tool(name_or_id=name_or_id)
 
@@ -2085,12 +2873,31 @@ def ovirt_host_upgrade_check(name_or_id: str) -> HostUpgradeCheckResult:
     ),
 )
 def ovirt_host_upgrade(
-    name_or_id: str,
-    reboot: bool = True,
-    confirm: bool = False,
-    async_: bool = True,
-    timeout_minutes: int = 60,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    reboot: Annotated[
+        bool,
+        Field(
+            description="Whether to automatically reboot the host after the upgrade completes (default: True)."
+        ),
+    ] = True,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    async_: Annotated[
+        bool, Field(description="Whether to execute the upgrade asynchronously (default: True).")
+    ] = True,
+    timeout_minutes: Annotated[
+        int,
+        Field(
+            description="Maximum duration in minutes for the upgrade playbook execution (default: 60)."
+        ),
+    ] = 60,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validates host eligibility (maintenance state) without starting the upgrade playbook."
+        ),
+    ] = False,
 ) -> HostUpgradeResult:
     """Upgrade operating system packages and VDSM on a hypervisor host."""
     return upgrade_host_tool(
@@ -2115,13 +2922,36 @@ def ovirt_host_upgrade(
     ),
 )
 def ovirt_host_reinstall(
-    name_or_id: str,
-    root_password: str | None = None,
-    activate: bool = True,
-    reboot: bool = True,
-    confirm: bool = False,
-    async_: bool = True,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    root_password: Annotated[
+        str | None,
+        Field(description="Optional SSH root password if host public key is not pre-installed."),
+    ] = None,
+    activate: Annotated[
+        bool,
+        Field(
+            description="Whether to automatically activate the host back to 'up' status after installation (default: True)."
+        ),
+    ] = True,
+    reboot: Annotated[
+        bool,
+        Field(
+            description="Whether to automatically reboot the host after installation finishes (default: True)."
+        ),
+    ] = True,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    async_: Annotated[
+        bool,
+        Field(description="Whether to execute the installation asynchronously (default: True)."),
+    ] = True,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="When True, simulates pre-flight validation without modifying host state."
+        ),
+    ] = False,
 ) -> HostInstallResult:
     """Reinstall or deploy management components on a hypervisor host."""
     return reinstall_host_tool(
@@ -2143,9 +2973,13 @@ def ovirt_host_reinstall(
     ),
 )
 def ovirt_host_refresh(
-    name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates host existence without executing refresh.")
+    ] = False,
 ) -> HostLifecycleResult:
     """Refresh host hardware, capabilities, and device inventory."""
     return refresh_host_tool(name_or_id=name_or_id, confirm=confirm, dry_run=dry_run)
@@ -2160,9 +2994,13 @@ def ovirt_host_refresh(
     ),
 )
 def ovirt_host_force_select_spm(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> HostLifecycleResult:
     """Force selection of this hypervisor host as Storage Pool Manager (SPM)."""
     return force_select_spm_tool(name_or_id=name_or_id, dry_run=dry_run, confirm=confirm)
@@ -2176,9 +3014,13 @@ def ovirt_host_force_select_spm(
     ),
 )
 def ovirt_host_enroll_certificate(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> HostLifecycleResult:
     """Enroll or renew host PKI certificate."""
     return enroll_certificate_host_tool(name_or_id=name_or_id, dry_run=dry_run, confirm=confirm)
@@ -2192,9 +3034,13 @@ def ovirt_host_enroll_certificate(
     ),
 )
 def ovirt_host_sync_all_networks(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> HostLifecycleResult:
     """Synchronize all networks on a host."""
     return sync_all_networks_host_tool(name_or_id=name_or_id, dry_run=dry_run, confirm=confirm)
@@ -2208,9 +3054,13 @@ def ovirt_host_sync_all_networks(
     ),
 )
 def ovirt_host_commit_net_config(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> HostLifecycleResult:
     """Commit persistent network configuration on a host."""
     return commit_net_config_host_tool(name_or_id=name_or_id, dry_run=dry_run, confirm=confirm)
@@ -2227,10 +3077,21 @@ def ovirt_host_commit_net_config(
     ),
 )
 def ovirt_host_delete(
-    name_or_id: str,
-    force: bool = False,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[
+        str, Field(description="Display name or UUID of the hypervisor host to remove.")
+    ],
+    force: Annotated[
+        bool, Field(description="If True, forces removal even if SPM or active VMs are detected.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, simulates deletion and validates state without removing the host."
+        ),
+    ] = False,
 ) -> HostDeleteResult:
     """Permanently delete/remove a hypervisor host from oVirt / OLVM."""
     return delete_host_tool(
@@ -2252,17 +3113,47 @@ def ovirt_host_delete(
     ),
 )
 def ovirt_host_create(
-    name: str,
-    address: str,
-    cluster: str,
-    root_password: str | None = None,
-    ssh_port: int | None = 22,
-    comment: str | None = None,
-    activate: bool = True,
-    reboot: bool = True,
-    deploy_hosted_engine: bool = False,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name: Annotated[str, Field(description="Display name or FQDN for the new host in oVirt.")],
+    address: Annotated[
+        str, Field(description="Reachable IP address or DNS hostname of the physical host.")
+    ],
+    cluster: Annotated[
+        str, Field(description="Display name or UUID of the cluster to assign the host to.")
+    ],
+    root_password: Annotated[
+        str | None, Field(description="Root password for SSH-based deployment (ovirt-host-deploy).")
+    ] = None,
+    ssh_port: Annotated[
+        int | None, Field(description="SSH port for host connectivity (default: 22).")
+    ] = 22,
+    comment: Annotated[str | None, Field(description="Optional administrative comment.")] = None,
+    activate: Annotated[
+        bool,
+        Field(
+            description="Whether to automatically activate the host after deployment completes (default: True)."
+        ),
+    ] = True,
+    reboot: Annotated[
+        bool,
+        Field(
+            description="Whether to automatically reboot the host if needed during deployment (default: True)."
+        ),
+    ] = True,
+    deploy_hosted_engine: Annotated[
+        bool,
+        Field(
+            description="Whether to configure the host for hosted engine execution (default: False)."
+        ),
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validates input parameters, cluster existence, and duplicate naming without adding the host."
+        ),
+    ] = False,
 ) -> HostCreateResult:
     """Add and provision a new hypervisor host in an oVirt / OLVM cluster."""
     return create_host_tool(
@@ -2290,8 +3181,13 @@ def ovirt_host_create(
     ),
 )
 def ovirt_host_nic_list(
-    name_or_id: str,
-    include_lldp: bool = True,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    include_lldp: Annotated[
+        bool,
+        Field(
+            description="Whether to query LLDP neighbor discovery data for switch port/chassis details."
+        ),
+    ] = True,
 ) -> list[HostNicInfo]:
     """List physical network interfaces on a host."""
     return list_host_nics_tool(name_or_id=name_or_id, include_lldp=include_lldp)
@@ -2304,7 +3200,9 @@ def ovirt_host_nic_list(
         "including node index, memory in MB, and assigned CPU core IDs."
     ),
 )
-def ovirt_host_numa_list(name_or_id: str) -> list[HostNumaNodeInfo]:
+def ovirt_host_numa_list(
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+) -> list[HostNumaNodeInfo]:
     """List NUMA node topology on a host."""
     return list_host_numa_tool(name_or_id=name_or_id)
 
@@ -2317,8 +3215,10 @@ def ovirt_host_numa_list(name_or_id: str) -> list[HostNumaNodeInfo]:
     ),
 )
 def ovirt_host_device_list(
-    name_or_id: str,
-    max_devices: int = 50,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    max_devices: Annotated[
+        int, Field(description="Maximum number of devices to return (default: 50).")
+    ] = 50,
 ) -> list[HostDeviceInfo]:
     """List PCI and hardware devices on a host."""
     return list_host_devices_tool(
@@ -2333,7 +3233,9 @@ def ovirt_host_device_list(
         "List storage domains and block/SAN storage server connections visible to a hypervisor host."
     ),
 )
-def ovirt_host_storage_list(name_or_id: str) -> list[dict[str, Any]]:
+def ovirt_host_storage_list(
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+) -> list[HostStorageConnectionInfo]:
     """List storage connections accessible to a host."""
     return list_host_storage_tool(name_or_id=name_or_id)
 
@@ -2346,9 +3248,14 @@ def ovirt_host_storage_list(name_or_id: str) -> list[dict[str, Any]]:
     ),
 )
 def ovirt_host_events(
-    name_or_id: str,
-    max_events: int = 25,
-    severity: str | None = None,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the hypervisor host.")],
+    max_events: Annotated[
+        int, Field(description="Maximum number of events to return (default: 25).")
+    ] = 25,
+    severity: Annotated[
+        str | None,
+        Field(description="Optional severity filter ('normal', 'warning', 'error', 'alert')."),
+    ] = None,
 ) -> list[HostEvent]:
     """Retrieve audit events for a hypervisor host."""
     return list_host_events_tool(
@@ -2380,9 +3287,13 @@ def ovirt_affinity_label_list() -> list[AffinityLabelInfo]:
     description="Create a new global Affinity Label in oVirt/OLVM. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_affinity_label_create(
-    name: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name: Annotated[str, Field(description="Name of the affinity label to create.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate parameters without creating the label.")
+    ] = False,
 ) -> AffinityLabelResult:
     """Create a new global Affinity Label."""
     return create_affinity_label_tool(
@@ -2401,10 +3312,17 @@ def ovirt_affinity_label_create(
     ),
 )
 def ovirt_affinity_label_delete(
-    name_or_id: str,
-    confirm: bool = False,
-    detach_first: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="UUID or name of the affinity label to delete.")],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe-mode.")] = False,
+    detach_first: Annotated[
+        bool,
+        Field(
+            description="If True, automatically detaches the label from all assigned hosts and VMs before deleting, avoiding HTTP 409 conflict errors."
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate deletion criteria without removing the label.")
+    ] = False,
 ) -> AffinityLabelResult:
     """Delete an Affinity Label."""
     return delete_affinity_label_tool(
@@ -2419,7 +3337,9 @@ def ovirt_affinity_label_delete(
     name="ovirt_host_label_list",
     description="List all Affinity Labels currently assigned to a hypervisor host.",
 )
-def ovirt_host_label_list(host_name_or_id: str) -> list[str]:
+def ovirt_host_label_list(
+    host_name_or_id: Annotated[str, Field(description="UUID or name of the hypervisor host.")],
+) -> list[str]:
     """List Affinity Labels on a host."""
     return list_host_labels_tool(host_name_or_id=host_name_or_id)
 
@@ -2429,10 +3349,16 @@ def ovirt_host_label_list(host_name_or_id: str) -> list[str]:
     description="Assign an Affinity Label to a hypervisor host. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_host_label_assign(
-    host_name_or_id: str,
-    label_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    host_name_or_id: Annotated[str, Field(description="UUID or name of the hypervisor host.")],
+    label_name_or_id: Annotated[
+        str, Field(description="UUID or name of the affinity label to assign.")
+    ],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate assignment without applying changes.")
+    ] = False,
 ) -> EntityLabelResult:
     """Assign an Affinity Label to a host."""
     return assign_host_label_tool(
@@ -2452,10 +3378,16 @@ def ovirt_host_label_assign(
     ),
 )
 def ovirt_host_label_unassign(
-    host_name_or_id: str,
-    label_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    host_name_or_id: Annotated[str, Field(description="UUID or name of the hypervisor host.")],
+    label_name_or_id: Annotated[
+        str, Field(description="UUID or name of the affinity label to remove.")
+    ],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate unassignment without applying changes.")
+    ] = False,
 ) -> EntityLabelResult:
     """Unassign an Affinity Label from a host."""
     return unassign_host_label_tool(
@@ -2470,7 +3402,9 @@ def ovirt_host_label_unassign(
     name="ovirt_vm_label_list",
     description="List all Affinity Labels currently assigned to a virtual machine.",
 )
-def ovirt_vm_label_list(vm_name_or_id: str) -> list[str]:
+def ovirt_vm_label_list(
+    vm_name_or_id: Annotated[str, Field(description="UUID or name of the virtual machine.")],
+) -> list[str]:
     """List Affinity Labels on a VM."""
     return list_vm_labels_tool(vm_name_or_id=vm_name_or_id)
 
@@ -2480,10 +3414,16 @@ def ovirt_vm_label_list(vm_name_or_id: str) -> list[str]:
     description="Assign an Affinity Label to a virtual machine. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_vm_label_assign(
-    vm_name_or_id: str,
-    label_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    vm_name_or_id: Annotated[str, Field(description="UUID or name of the virtual machine.")],
+    label_name_or_id: Annotated[
+        str, Field(description="UUID or name of the affinity label to assign.")
+    ],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate assignment without applying changes.")
+    ] = False,
 ) -> EntityLabelResult:
     """Assign an Affinity Label to a VM."""
     return assign_vm_label_tool(
@@ -2503,10 +3443,16 @@ def ovirt_vm_label_assign(
     ),
 )
 def ovirt_vm_label_unassign(
-    vm_name_or_id: str,
-    label_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    vm_name_or_id: Annotated[str, Field(description="UUID or name of the virtual machine.")],
+    label_name_or_id: Annotated[
+        str, Field(description="UUID or name of the affinity label to remove.")
+    ],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate unassignment without applying changes.")
+    ] = False,
 ) -> EntityLabelResult:
     """Unassign an Affinity Label from a VM."""
     return unassign_vm_label_tool(
@@ -2525,7 +3471,7 @@ def ovirt_vm_label_unassign(
     ),
 )
 def ovirt_cluster_affinity_group_list(
-    cluster_name_or_id: str,
+    cluster_name_or_id: Annotated[str, Field(description="UUID or name of the cluster.")],
 ) -> list[AffinityGroupInfo]:
     """List all Affinity Groups in a cluster."""
     return list_cluster_affinity_groups_tool(cluster_name_or_id=cluster_name_or_id)
@@ -2538,8 +3484,8 @@ def ovirt_cluster_affinity_group_list(
     ),
 )
 def ovirt_cluster_affinity_group_get(
-    cluster_name_or_id: str,
-    group_name_or_id: str,
+    cluster_name_or_id: Annotated[str, Field(description="UUID or name of the cluster.")],
+    group_name_or_id: Annotated[str, Field(description="UUID or name of the affinity group.")],
 ) -> AffinityGroupInfo:
     """Get Affinity Group details."""
     return get_cluster_affinity_group_tool(
@@ -2557,22 +3503,52 @@ def ovirt_cluster_affinity_group_get(
     ),
 )
 def ovirt_cluster_affinity_group_create(
-    cluster_name_or_id: str,
-    name: str,
-    description: str | None = None,
-    priority: float | None = None,
-    vm_positive: bool = True,
-    vm_enforcing: bool = False,
-    vm_enabled: bool = True,
-    host_positive: bool = True,
-    host_enforcing: bool = False,
-    host_enabled: bool = True,
-    vms: list[str] | None = None,
-    hosts: list[str] | None = None,
-    vm_labels: list[str] | None = None,
-    host_labels: list[str] | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    cluster_name_or_id: Annotated[str, Field(description="UUID or name of the cluster.")],
+    name: Annotated[str, Field(description="Name of the affinity group.")],
+    description: Annotated[str | None, Field(description="Optional description.")] = None,
+    priority: Annotated[
+        float | None, Field(description="Priority value for scheduling (1-5 or float).")
+    ] = None,
+    vm_positive: Annotated[
+        bool,
+        Field(
+            description="Positive VM affinity (run together) if True, negative (anti-affinity) if False."
+        ),
+    ] = True,
+    vm_enforcing: Annotated[
+        bool, Field(description="Mandatory enforcement if True, soft preference if False.")
+    ] = False,
+    vm_enabled: Annotated[bool, Field(description="Whether the VM rule is enabled.")] = True,
+    host_positive: Annotated[
+        bool,
+        Field(
+            description="Positive Host affinity (run on these hosts) if True, negative (forbidden) if False."
+        ),
+    ] = True,
+    host_enforcing: Annotated[
+        bool, Field(description="Mandatory host enforcement if True, soft preference if False.")
+    ] = False,
+    host_enabled: Annotated[bool, Field(description="Whether the Host rule is enabled.")] = True,
+    vms: Annotated[
+        list[str] | None,
+        Field(description="Optional list of VM names or UUIDs to include in this group."),
+    ] = None,
+    hosts: Annotated[
+        list[str] | None,
+        Field(description="Optional list of Host names or UUIDs to include in this group."),
+    ] = None,
+    vm_labels: Annotated[
+        list[str] | None, Field(description="Optional list of VM affinity label names or UUIDs.")
+    ] = None,
+    host_labels: Annotated[
+        list[str] | None, Field(description="Optional list of Host affinity label names or UUIDs.")
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate group creation without creating it.")
+    ] = False,
 ) -> AffinityGroupResult:
     """Create a new Affinity Group in a cluster."""
     return create_cluster_affinity_group_tool(
@@ -2603,23 +3579,41 @@ def ovirt_cluster_affinity_group_create(
     ),
 )
 def ovirt_cluster_affinity_group_update(
-    cluster_name_or_id: str,
-    group_name_or_id: str,
-    name: str | None = None,
-    description: str | None = None,
-    priority: float | None = None,
-    vm_positive: bool | None = None,
-    vm_enforcing: bool | None = None,
-    vm_enabled: bool | None = None,
-    host_positive: bool | None = None,
-    host_enforcing: bool | None = None,
-    host_enabled: bool | None = None,
-    vms: list[str] | None = None,
-    hosts: list[str] | None = None,
-    vm_labels: list[str] | None = None,
-    host_labels: list[str] | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    cluster_name_or_id: Annotated[str, Field(description="UUID or name of the cluster.")],
+    group_name_or_id: Annotated[str, Field(description="UUID or name of the affinity group.")],
+    name: Annotated[str | None, Field(description="New name for the affinity group.")] = None,
+    description: Annotated[str | None, Field(description="New description.")] = None,
+    priority: Annotated[float | None, Field(description="New priority value.")] = None,
+    vm_positive: Annotated[
+        bool | None, Field(description="New positive VM affinity setting.")
+    ] = None,
+    vm_enforcing: Annotated[bool | None, Field(description="New VM enforcing setting.")] = None,
+    vm_enabled: Annotated[bool | None, Field(description="New VM enabled setting.")] = None,
+    host_positive: Annotated[
+        bool | None, Field(description="New positive Host affinity setting.")
+    ] = None,
+    host_enforcing: Annotated[bool | None, Field(description="New Host enforcing setting.")] = None,
+    host_enabled: Annotated[bool | None, Field(description="New Host enabled setting.")] = None,
+    vms: Annotated[
+        list[str] | None,
+        Field(description="New complete list of member VMs (replaces current list if provided)."),
+    ] = None,
+    hosts: Annotated[
+        list[str] | None,
+        Field(description="New complete list of member Hosts (replaces current list if provided)."),
+    ] = None,
+    vm_labels: Annotated[
+        list[str] | None, Field(description="New complete list of member VM labels.")
+    ] = None,
+    host_labels: Annotated[
+        list[str] | None, Field(description="New complete list of member Host labels.")
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate group update without applying changes.")
+    ] = False,
 ) -> AffinityGroupResult:
     """Update an Affinity Group in a cluster."""
     return update_cluster_affinity_group_tool(
@@ -2651,10 +3645,14 @@ def ovirt_cluster_affinity_group_update(
     ),
 )
 def ovirt_cluster_affinity_group_delete(
-    cluster_name_or_id: str,
-    group_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    cluster_name_or_id: Annotated[str, Field(description="UUID or name of the cluster.")],
+    group_name_or_id: Annotated[
+        str, Field(description="UUID or name of the affinity group to delete.")
+    ],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe-mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate group deletion without removing it.")
+    ] = False,
 ) -> AffinityGroupResult:
     """Delete an Affinity Group from a cluster."""
     return delete_cluster_affinity_group_tool(
@@ -2678,7 +3676,7 @@ def ovirt_cluster_affinity_group_delete(
     ),
 )
 def ovirt_host_network_attachment_list(
-    host_name_or_id: str,
+    host_name_or_id: Annotated[str, Field(description="UUID or name of the hypervisor host.")],
 ) -> list[HostNetworkAttachmentInfo]:
     """List logical network attachments on a host."""
     return list_host_network_attachments_tool(host_name_or_id=host_name_or_id)
@@ -2689,11 +3687,22 @@ def ovirt_host_network_attachment_list(
     description=("Discover available iSCSI targets on a storage portal from a hypervisor host."),
 )
 def ovirt_host_iscsi_discover(
-    host_name_or_id: str,
-    address: str,
-    port: int = 3260,
-    username: str | None = None,
-    password: str | None = None,
+    host_name_or_id: Annotated[
+        str, Field(description="UUID or name of the hypervisor host performing discovery.")
+    ],
+    address: Annotated[
+        str,
+        Field(
+            description="IP address or hostname of the storage server portal (e.g. '192.0.2.10')."
+        ),
+    ],
+    port: Annotated[int, Field(description="iSCSI portal TCP port (default: 3260).")] = 3260,
+    username: Annotated[
+        str | None, Field(description="Optional CHAP authentication username.")
+    ] = None,
+    password: Annotated[
+        str | None, Field(description="Optional CHAP authentication password.")
+    ] = None,
 ) -> HostIscsiDiscoverResult:
     """Discover iSCSI targets from a host."""
     return discover_host_iscsi_tool(
@@ -2712,14 +3721,24 @@ def ovirt_host_iscsi_discover(
     ),
 )
 def ovirt_host_iscsi_login(
-    host_name_or_id: str,
-    address: str,
-    target: str,
-    port: int = 3260,
-    username: str | None = None,
-    password: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    host_name_or_id: Annotated[str, Field(description="UUID or name of the hypervisor host.")],
+    address: Annotated[str, Field(description="IP address or hostname of the iSCSI portal.")],
+    target: Annotated[
+        str,
+        Field(
+            description="Target IQN to log in to (e.g. 'iqn.2024-01.org.example:storage.target01')."
+        ),
+    ],
+    port: Annotated[int, Field(description="iSCSI portal port (default: 3260).")] = 3260,
+    username: Annotated[str | None, Field(description="Optional CHAP username.")] = None,
+    password: Annotated[str | None, Field(description="Optional CHAP password.")] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(description="If True, validates connection parameters without initiating login."),
+    ] = False,
 ) -> HostIscsiLoginResult:
     """Log in to an iSCSI target from a host."""
     return login_host_iscsi_tool(
@@ -2742,10 +3761,22 @@ def ovirt_host_iscsi_login(
     ),
 )
 def ovirt_host_network_sync(
-    host_name_or_id: str,
-    network_attachment_id: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    host_name_or_id: Annotated[str, Field(description="UUID or name of the hypervisor host.")],
+    network_attachment_id: Annotated[
+        str | None,
+        Field(
+            description="Optional UUID of a specific attachment to synchronize. If omitted, synchronizes all out-of-sync attachments on the host."
+        ),
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validates network synchronization without modifying host interfaces."
+        ),
+    ] = False,
 ) -> HostNetworkSetupResult:
     """Synchronize out-of-sync network attachments on a host."""
     return sync_host_network_tool(
@@ -2780,7 +3811,9 @@ def ovirt_storage_domain_list() -> list[StorageDomainSummary]:
         "templates, and VMs for a Storage Domain."
     ),
 )
-def ovirt_storage_domain_get(name_or_id: str) -> StorageDomainDetail:
+def ovirt_storage_domain_get(
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the storage domain.")],
+) -> StorageDomainDetail:
     """Get storage domain details."""
     return get_storage_domain_tool(name_or_id=name_or_id)
 
@@ -2793,15 +3826,30 @@ def ovirt_storage_domain_get(name_or_id: str) -> StorageDomainDetail:
     ),
 )
 def ovirt_storage_domain_create_nfs(
-    name: str,
-    host_name_or_id: str,
-    address: str,
-    path: str,
-    domain_type: str = "data",
-    nfs_version: str = "auto",
-    description: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name: Annotated[str, Field(description="Unique name for the storage domain.")],
+    host_name_or_id: Annotated[
+        str,
+        Field(description="Hypervisor host responsible for initializing storage domain metadata."),
+    ],
+    address: Annotated[
+        str, Field(description="IP address or hostname of the NFS server (e.g. '192.0.2.20').")
+    ],
+    path: Annotated[str, Field(description="Exported NFS directory path (e.g. '/exports/data').")],
+    domain_type: Annotated[
+        str, Field(description="Domain role: 'data', 'iso', or 'export' (default: 'data').")
+    ] = "data",
+    nfs_version: Annotated[
+        str, Field(description="NFS version: 'auto', 'v3', 'v4', 'v4_1', 'v4_2' (default: 'auto').")
+    ] = "auto",
+    description: Annotated[
+        str | None, Field(description="Optional human-readable description.")
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates configuration without creating storage domain.")
+    ] = False,
 ) -> StorageDomainResult:
     """Create a new NFS Storage Domain."""
     return create_nfs_storage_domain_tool(
@@ -2822,10 +3870,18 @@ def ovirt_storage_domain_create_nfs(
     description="Attach a Storage Domain to a Data Center. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_storage_domain_attach(
-    storage_domain_name_or_id: str,
-    data_center_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    storage_domain_name_or_id: Annotated[
+        str, Field(description="Name or UUID of the storage domain to attach.")
+    ],
+    data_center_name_or_id: Annotated[
+        str, Field(description="Name or UUID of the target Data Center.")
+    ],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates attachment eligibility without attaching.")
+    ] = False,
 ) -> StorageDomainResult:
     """Attach a storage domain to a Data Center."""
     return attach_storage_domain_tool(
@@ -2841,10 +3897,16 @@ def ovirt_storage_domain_attach(
     description="Activate an attached Storage Domain in a Data Center. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_storage_domain_activate(
-    storage_domain_name_or_id: str,
-    data_center_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    storage_domain_name_or_id: Annotated[
+        str, Field(description="Name or UUID of the storage domain.")
+    ],
+    data_center_name_or_id: Annotated[str, Field(description="Name or UUID of the Data Center.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates activation eligibility without activating.")
+    ] = False,
 ) -> StorageDomainResult:
     """Activate a storage domain in a Data Center."""
     return activate_storage_domain_tool(
@@ -2863,10 +3925,17 @@ def ovirt_storage_domain_activate(
     ),
 )
 def ovirt_storage_domain_maintenance(
-    storage_domain_name_or_id: str,
-    data_center_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    storage_domain_name_or_id: Annotated[
+        str, Field(description="Name or UUID of the storage domain.")
+    ],
+    data_center_name_or_id: Annotated[str, Field(description="Name or UUID of the Data Center.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(description="If True, validates deactivation eligibility without changing status."),
+    ] = False,
 ) -> StorageDomainResult:
     """Move a storage domain to maintenance mode."""
     return maintenance_storage_domain_tool(
@@ -2886,10 +3955,14 @@ def ovirt_storage_domain_maintenance(
     ),
 )
 def ovirt_storage_domain_detach(
-    storage_domain_name_or_id: str,
-    data_center_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    storage_domain_name_or_id: Annotated[
+        str, Field(description="Name or UUID of the storage domain.")
+    ],
+    data_center_name_or_id: Annotated[str, Field(description="Name or UUID of the Data Center.")],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe-mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
 ) -> StorageDomainResult:
     """Detach a storage domain from a Data Center."""
     return detach_storage_domain_tool(
@@ -2909,11 +3982,23 @@ def ovirt_storage_domain_detach(
     ),
 )
 def ovirt_storage_domain_delete(
-    name_or_id: str,
-    host_name_or_id: str | None = None,
-    format: bool = False,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Name or UUID of the storage domain to delete.")],
+    host_name_or_id: Annotated[
+        str | None,
+        Field(
+            description="Hypervisor host required by oVirt to format or wipe storage metadata. If omitted, the SPM or first active host is used automatically."
+        ),
+    ] = None,
+    format: Annotated[
+        bool,
+        Field(
+            description="Whether to format the underlying storage, wiping all disk images (DESTRUCTIVE)."
+        ),
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe-mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
 ) -> StorageDomainResult:
     """Delete a storage domain."""
     return delete_storage_domain_tool(
@@ -2934,9 +4019,11 @@ def ovirt_storage_domain_delete(
     ),
 )
 def ovirt_storage_domain_update_ovf_store(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Name or UUID of the storage domain.")],
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe-mode.")] = False,
 ) -> StorageDomainResult:
     """Trigger immediate OVF store synchronization on a storage domain."""
     return update_ovf_store_tool(name_or_id=name_or_id, dry_run=dry_run, confirm=confirm)
@@ -2950,10 +4037,19 @@ def ovirt_storage_domain_update_ovf_store(
     ),
 )
 def ovirt_storage_domain_refresh_luns(
-    name_or_id: str,
-    logical_units: list[str] | None = None,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Name or UUID of the storage domain.")],
+    logical_units: Annotated[
+        list[str] | None,
+        Field(
+            description="Optional list of specific LUN IDs to refresh. If None, refreshes all LUNs."
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> StorageDomainResult:
     """Refresh LUN sizes and visibility on a storage domain."""
     return refresh_luns_storage_domain_tool(
@@ -2972,10 +4068,16 @@ def ovirt_storage_domain_refresh_luns(
     ),
 )
 def ovirt_storage_domain_reduce_luns(
-    name_or_id: str,
-    logical_units: list[str],
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Name or UUID of the storage domain.")],
+    logical_units: Annotated[
+        list[str], Field(description="List of LUN IDs to release/reduce from the domain.")
+    ],
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> StorageDomainResult:
     """Release and reduce unused LUNs from a storage domain."""
     return reduce_luns_storage_domain_tool(
@@ -2998,7 +4100,11 @@ def ovirt_storage_domain_reduce_luns(
         "including system Blank template, custom images, hardware specs (vCPU, RAM), and versioning."
     ),
 )
-def ovirt_template_list(search: str | None = None) -> list[TemplateSummary]:
+def ovirt_template_list(
+    search: Annotated[
+        str | None, Field(description="Optional search query (e.g. 'name=gold*', 'status=ok').")
+    ] = None,
+) -> list[TemplateSummary]:
     """List virtual machine templates and golden images."""
     return list_templates_tool(search=search)
 
@@ -3010,7 +4116,9 @@ def ovirt_template_list(search: str | None = None) -> list[TemplateSummary]:
         "including attached disk references, NIC count, CPU topology, memory, and OS type."
     ),
 )
-def ovirt_template_get(name_or_id: str) -> TemplateDetail:
+def ovirt_template_get(
+    name_or_id: Annotated[str, Field(description="Template name or UUID.")],
+) -> TemplateDetail:
     """Get detailed specification of a template."""
     return get_template_tool(name_or_id=name_or_id)
 
@@ -3025,13 +4133,21 @@ def ovirt_template_get(name_or_id: str) -> TemplateDetail:
     ),
 )
 def ovirt_template_create_from_vm(
-    vm_name_or_id: str,
-    template_name: str,
-    description: str | None = None,
-    wait: bool = True,
-    timeout: int = 300,
-    confirm: bool = False,
-    dry_run: bool = False,
+    vm_name_or_id: Annotated[str, Field(description="Name or UUID of the source virtual machine.")],
+    template_name: Annotated[str, Field(description="Name for the new template.")],
+    description: Annotated[str | None, Field(description="Optional descriptive text.")] = None,
+    wait: Annotated[
+        bool,
+        Field(description="Whether to synchronously wait until template provisioning completes."),
+    ] = True,
+    timeout: Annotated[int, Field(description="Maximum wait time in seconds.")] = 300,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe-mode.")] = False,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validates VM power state and name availability without creating the template."
+        ),
+    ] = False,
 ) -> TemplateResult:
     """Create a new template from an existing VM."""
     return create_template_from_vm_tool(
@@ -3055,11 +4171,18 @@ def ovirt_template_create_from_vm(
     ),
 )
 def ovirt_template_delete(
-    name_or_id: str,
-    confirm: bool = False,
-    wait: bool = True,
-    timeout: int = 180,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Template name or UUID.")],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe-mode.")] = False,
+    wait: Annotated[
+        bool, Field(description="Whether to synchronously wait for removal to complete.")
+    ] = True,
+    timeout: Annotated[int, Field(description="Maximum wait time in seconds.")] = 180,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validates template deletion criteria without removing the template."
+        ),
+    ] = False,
 ) -> TemplateResult:
     """Delete a template from the environment."""
     return delete_template_tool(
@@ -3079,11 +4202,19 @@ def ovirt_template_delete(
     ),
 )
 def ovirt_template_export(
-    name_or_id: str,
-    storage_domain: str,
-    exclusive: bool = False,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Template name or UUID.")],
+    storage_domain: Annotated[
+        str, Field(description="Name or UUID of the destination export storage domain.")
+    ],
+    exclusive: Annotated[
+        bool, Field(description="Whether to overwrite existing template in the export domain.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> TemplateResult:
     """Export a template to an export storage domain."""
     return export_template_tool(
@@ -3108,14 +4239,28 @@ def ovirt_template_export(
     ),
 )
 def ovirt_vm_export(
-    vm_name_or_id: str,
-    storage_domain: str | None = None,
-    host: str | None = None,
-    directory: str | None = None,
-    filename: str | None = None,
-    discard_snapshots: bool = False,
-    confirm: bool = False,
-    dry_run: bool = False,
+    vm_name_or_id: Annotated[str, Field(description="Virtual machine display name or UUID.")],
+    storage_domain: Annotated[
+        str | None, Field(description="Name or UUID of target Export Storage Domain.")
+    ] = None,
+    host: Annotated[
+        str | None,
+        Field(description="Host name or UUID for OVA export (required if directory is specified)."),
+    ] = None,
+    directory: Annotated[
+        str | None,
+        Field(description="Target path on host filesystem where the OVA file will be created."),
+    ] = None,
+    filename: Annotated[
+        str | None, Field(description="Optional custom OVA filename (e.g. 'my-app.ova').")
+    ] = None,
+    discard_snapshots: Annotated[
+        bool, Field(description="Whether to collapse and discard snapshot history during export.")
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates export preconditions without executing export.")
+    ] = False,
 ) -> VmExportResult:
     """Export a virtual machine to an Export Storage Domain or as an OVA."""
     return export_vm_tool(
@@ -3138,12 +4283,23 @@ def ovirt_vm_export(
     ),
 )
 def ovirt_vm_import(
-    storage_domain: str,
-    vm_name_or_id: str,
-    cluster: str,
-    target_storage_domain: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    storage_domain: Annotated[
+        str, Field(description="Name or UUID of the Export Storage Domain containing the VM.")
+    ],
+    vm_name_or_id: Annotated[
+        str, Field(description="Display name or UUID of the virtual machine on the export domain.")
+    ],
+    cluster: Annotated[
+        str, Field(description="Target cluster name or UUID where the VM will run.")
+    ],
+    target_storage_domain: Annotated[
+        str | None,
+        Field(description="Target data storage domain for the imported disks (optional)."),
+    ] = None,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates import preconditions without importing the VM.")
+    ] = False,
 ) -> VmImportResult:
     """Import a virtual machine from an Export Storage Domain."""
     return import_vm_tool(
@@ -3164,10 +4320,15 @@ def ovirt_vm_import(
     ),
 )
 def ovirt_disk_export(
-    disk_name_or_id: str,
-    storage_domain: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    disk_name_or_id: Annotated[
+        str, Field(description="Virtual disk display name, alias, or UUID.")
+    ],
+    storage_domain: Annotated[str, Field(description="Target Export Storage Domain name or UUID.")],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
+    dry_run: Annotated[
+        bool,
+        Field(description="If True, validates export preconditions without exporting the disk."),
+    ] = False,
 ) -> DiskOperationResult:
     """Export a virtual disk to an Export Storage Domain."""
     return export_disk_tool(
@@ -3192,8 +4353,12 @@ def ovirt_disk_export(
     ),
 )
 def ovirt_cluster_list(
-    search: str | None = None,
-    data_center: str | None = None,
+    search: Annotated[
+        str | None, Field(description="Optional search filter query (e.g. 'name=Prod*').")
+    ] = None,
+    data_center: Annotated[
+        str | None, Field(description="Optional parent Data Center name or UUID filter.")
+    ] = None,
 ) -> list[ClusterSummary]:
     """List virtualization clusters in the environment."""
     return list_clusters_tool(search=search, data_center=data_center)
@@ -3207,7 +4372,9 @@ def ovirt_cluster_list(
         "live migration encryption, and fencing policies."
     ),
 )
-def ovirt_cluster_get(name_or_id: str) -> ClusterDetail:
+def ovirt_cluster_get(
+    name_or_id: Annotated[str, Field(description="Cluster display name or UUID.")],
+) -> ClusterDetail:
     """Retrieve full configuration and capability profile of a cluster."""
     return get_cluster_tool(name_or_id=name_or_id)
 
@@ -3223,36 +4390,118 @@ def ovirt_cluster_get(name_or_id: str) -> ClusterDetail:
     ),
 )
 def ovirt_cluster_update(
-    name_or_id: str,
-    name: str | None = None,
-    description: str | None = None,
-    comment: str | None = None,
-    cpu_type: str | None = None,
-    compatibility_version: str | None = None,
-    migration_auto_converge: str | None = None,
-    migration_compressed: str | None = None,
-    migration_encrypted: str | None = None,
-    migration_bandwidth_method: str | None = None,
-    migration_bandwidth_custom_value: int | None = None,
-    migration_parallel_policy: str | None = None,
-    migration_custom_parallel: int | None = None,
-    migration_policy_id: str | None = None,
-    scheduling_policy_id: str | None = None,
-    scheduling_policy_name: str | None = None,
-    scheduling_policy_properties: dict[str, str] | None = None,
-    ballooning_enabled: bool | None = None,
-    ha_reservation: bool | None = None,
-    ksm_enabled: bool | None = None,
-    memory_overcommit_percent: int | None = None,
-    error_handling: str | None = None,
-    switch_type: str | None = None,
-    mac_pool_id: str | None = None,
-    fencing_enabled: bool | None = None,
-    skip_fencing_if_connectivity_broken: bool | None = None,
-    skip_fencing_if_sd_active: bool | None = None,
-    firewall_type: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Cluster display name or UUID.")],
+    name: Annotated[str | None, Field(description="Optional new cluster display name.")] = None,
+    description: Annotated[
+        str | None, Field(description="Optional cluster description text.")
+    ] = None,
+    comment: Annotated[str | None, Field(description="Optional administrative comment.")] = None,
+    cpu_type: Annotated[
+        str | None,
+        Field(
+            description="Optional CPU family/model (e.g. 'Intel SandyBridge Family', 'AMD EPYC')."
+        ),
+    ] = None,
+    compatibility_version: Annotated[
+        str | None, Field(description="Optional cluster compatibility level string (e.g. '4.7').")
+    ] = None,
+    migration_auto_converge: Annotated[
+        str | None,
+        Field(description="VM live migration auto-converge ('true', 'false', 'inherit')."),
+    ] = None,
+    migration_compressed: Annotated[
+        str | None, Field(description="VM live migration compression ('true', 'false', 'inherit').")
+    ] = None,
+    migration_encrypted: Annotated[
+        str | None, Field(description="VM live migration encryption ('true', 'false', 'inherit').")
+    ] = None,
+    migration_bandwidth_method: Annotated[
+        str | None,
+        Field(description="Bandwidth limit mode ('auto', 'hypervisor_default', 'custom')."),
+    ] = None,
+    migration_bandwidth_custom_value: Annotated[
+        int | None,
+        Field(description="Custom bandwidth limit in Mbps when bandwidth method is custom."),
+    ] = None,
+    migration_parallel_policy: Annotated[
+        str | None,
+        Field(
+            description="Parallel migration policy ('auto', 'auto_parallel', 'custom', 'disabled', 'inherit')."
+        ),
+    ] = None,
+    migration_custom_parallel: Annotated[
+        int | None,
+        Field(description="Maximum parallel outgoing/incoming live migrations per host."),
+    ] = None,
+    migration_policy_id: Annotated[
+        str | None,
+        Field(
+            description="UUID of migration convergence policy (e.g. Minimal downtime, Post-copy)."
+        ),
+    ] = None,
+    scheduling_policy_id: Annotated[
+        str | None, Field(description="UUID of workload placement scheduling policy.")
+    ] = None,
+    scheduling_policy_name: Annotated[
+        str | None,
+        Field(description="Name of scheduling policy (e.g. 'evenly_distributed', 'power_saving')."),
+    ] = None,
+    scheduling_policy_properties: Annotated[
+        dict[str, str] | None,
+        Field(
+            description="Key-value threshold properties for scheduling policy (e.g. HighUtilization, LowUtilization)."
+        ),
+    ] = None,
+    ballooning_enabled: Annotated[
+        bool | None,
+        Field(description="Enable or disable memory ballooning optimization for the cluster."),
+    ] = None,
+    ha_reservation: Annotated[
+        bool | None,
+        Field(description="Enable or disable High Availability hardware capacity reservation."),
+    ] = None,
+    ksm_enabled: Annotated[
+        bool | None,
+        Field(description="Enable or disable Kernel Samepage Merging (KSM) memory de-duplication."),
+    ] = None,
+    memory_overcommit_percent: Annotated[
+        int | None,
+        Field(description="Memory overcommit allowance percentage (e.g. 100, 150, 200)."),
+    ] = None,
+    error_handling: Annotated[
+        str | None,
+        Field(
+            description="Strategy upon VM deployment error ('migrate', 'do_not_migrate', 'migrate_highly_available')."
+        ),
+    ] = None,
+    switch_type: Annotated[
+        str | None, Field(description="Virtual network switch framework ('legacy' or 'ovs').")
+    ] = None,
+    mac_pool_id: Annotated[
+        str | None, Field(description="UUID of default MAC address pool.")
+    ] = None,
+    fencing_enabled: Annotated[
+        bool | None,
+        Field(description="Whether host IPMI/power fencing is enabled for the cluster."),
+    ] = None,
+    skip_fencing_if_connectivity_broken: Annotated[
+        bool | None, Field(description="Skip fencing if connectivity is broken.")
+    ] = None,
+    skip_fencing_if_sd_active: Annotated[
+        bool | None, Field(description="Skip fencing if storage domain is active.")
+    ] = None,
+    firewall_type: Annotated[
+        str | None, Field(description="Host firewall manager type ('firewalld', 'iptables').")
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validate parameters and preview update without applying changes."
+        ),
+    ] = False,
 ) -> ClusterDetail:
     """Update settings and policies of an existing virtualization cluster."""
     return update_cluster_tool(
@@ -3297,9 +4546,12 @@ def ovirt_cluster_update(
     ),
 )
 def ovirt_cluster_sync_all_networks(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Cluster display name or UUID.")],
+    dry_run: Annotated[
+        bool,
+        Field(description="If True, simulate the synchronization without triggering engine tasks."),
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
 ) -> ClusterOperationResult:
     """Synchronize logical networks across all hosts in a cluster."""
     return sync_all_cluster_networks_tool(name_or_id=name_or_id, dry_run=dry_run, confirm=confirm)
@@ -3313,9 +4565,11 @@ def ovirt_cluster_sync_all_networks(
     ),
 )
 def ovirt_cluster_reset_emulated_machine(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Cluster display name or UUID.")],
+    dry_run: Annotated[
+        bool, Field(description="If True, simulate the reset without altering cluster settings.")
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
 ) -> ClusterOperationResult:
     """Reset default emulated machine type in a cluster."""
     return reset_cluster_emulated_machine_tool(
@@ -3331,7 +4585,12 @@ def ovirt_cluster_reset_emulated_machine(
     ),
 )
 def ovirt_scheduling_policy_list(
-    search: str | None = None,
+    search: Annotated[
+        str | None,
+        Field(
+            description="Optional case-insensitive substring filter for policy name or description."
+        ),
+    ] = None,
 ) -> list[SchedulingPolicySummary]:
     """List cluster workload scheduling policies."""
     return list_scheduling_policies_tool(search=search)
@@ -3346,7 +4605,12 @@ def ovirt_scheduling_policy_list(
     ),
 )
 def ovirt_scheduling_policy_get(
-    name_or_id: str,
+    name_or_id: Annotated[
+        str,
+        Field(
+            description="Scheduling policy name (e.g. 'evenly_distributed', 'power_saving') or UUID."
+        ),
+    ],
 ) -> SchedulingPolicyDetail:
     """Retrieve detailed scheduling policy configuration."""
     return get_scheduling_policy_tool(name_or_id=name_or_id)
@@ -3359,7 +4623,11 @@ def ovirt_scheduling_policy_get(
         "(shared/local), compatibility version, and quota mode."
     ),
 )
-def ovirt_datacenter_list(search: str | None = None) -> list[DataCenterSummary]:
+def ovirt_datacenter_list(
+    search: Annotated[
+        str | None, Field(description="Optional search query (e.g. 'status=up', 'name=Home*').")
+    ] = None,
+) -> list[DataCenterSummary]:
     """List Data Centers in the virtualization environment."""
     return list_datacenters_tool(search=search)
 
@@ -3371,7 +4639,9 @@ def ovirt_datacenter_list(search: str | None = None) -> list[DataCenterSummary]:
         "attached Storage Domains, and defined logical networks."
     ),
 )
-def ovirt_datacenter_get(name_or_id: str) -> DataCenterDetail:
+def ovirt_datacenter_get(
+    name_or_id: Annotated[str, Field(description="Data Center name or UUID.")],
+) -> DataCenterDetail:
     """Get detailed specification of a Data Center."""
     return get_datacenter_tool(name_or_id=name_or_id)
 
@@ -3384,9 +4654,13 @@ def ovirt_datacenter_get(name_or_id: str) -> DataCenterDetail:
     ),
 )
 def ovirt_datacenter_clean_finished_tasks(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Name or UUID of the Data Center.")],
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without executing.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag for mutation in Safe Mode.")
+    ] = False,
 ) -> DataCenterOperationResult:
     """Clean finished asynchronous tasks for a Data Center."""
     return clean_finished_tasks_datacenter_tool(
@@ -3400,7 +4674,11 @@ def ovirt_datacenter_clean_finished_tasks(
         "List resource quotas defined across Data Centers or within a specific Data Center."
     ),
 )
-def ovirt_quota_list(data_center: str | None = None) -> list[QuotaSummary]:
+def ovirt_quota_list(
+    data_center: Annotated[
+        str | None, Field(description="Optional Data Center name or UUID to filter quotas.")
+    ] = None,
+) -> list[QuotaSummary]:
     """List resource quotas."""
     return list_quotas_tool(data_center=data_center)
 
@@ -3413,8 +4691,10 @@ def ovirt_quota_list(data_center: str | None = None) -> list[QuotaSummary]:
     ),
 )
 def ovirt_quota_get(
-    name_or_id: str,
-    data_center: str | None = None,
+    name_or_id: Annotated[str, Field(description="Quota name or UUID.")],
+    data_center: Annotated[
+        str | None, Field(description="Optional Data Center name or UUID scoping the search.")
+    ] = None,
 ) -> QuotaDetail:
     """Get detailed quota limits."""
     return get_quota_tool(name_or_id=name_or_id, data_center=data_center)
@@ -3428,11 +4708,18 @@ def ovirt_quota_get(
     ),
 )
 def ovirt_quota_create(
-    name: str,
-    data_center: str,
-    description: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name: Annotated[str, Field(description="Name for the new quota.")],
+    data_center: Annotated[str, Field(description="Name or UUID of the parent Data Center.")],
+    description: Annotated[str | None, Field(description="Optional descriptive notes.")] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validate parameters and environment without creating the quota."
+        ),
+    ] = False,
 ) -> QuotaResult:
     """Create a new quota in a Data Center."""
     return create_quota_tool(
@@ -3452,10 +4739,15 @@ def ovirt_quota_create(
     ),
 )
 def ovirt_quota_delete(
-    name_or_id: str,
-    data_center: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Quota name or UUID.")],
+    data_center: Annotated[str, Field(description="Name or UUID of the parent Data Center.")],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe-mode.")] = False,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validate parameters and environment without deleting the quota."
+        ),
+    ] = False,
 ) -> QuotaResult:
     """Delete a quota from a Data Center."""
     return delete_quota_tool(
@@ -3473,7 +4765,11 @@ def ovirt_quota_delete(
         "including 802.1Q VLAN encapsulation tag, MTU, and status."
     ),
 )
-def ovirt_network_list(data_center: str | None = None) -> list[LogicalNetworkSummary]:
+def ovirt_network_list(
+    data_center: Annotated[
+        str | None, Field(description="Optional Data Center name or UUID to filter networks.")
+    ] = None,
+) -> list[LogicalNetworkSummary]:
     """List logical networks."""
     return list_logical_networks_tool(data_center=data_center)
 
@@ -3485,7 +4781,9 @@ def ovirt_network_list(data_center: str | None = None) -> list[LogicalNetworkSum
         "usages, and associated vNIC profile names for a specific logical network."
     ),
 )
-def ovirt_network_get(name_or_id: str) -> LogicalNetworkDetail:
+def ovirt_network_get(
+    name_or_id: Annotated[str, Field(description="Name or UUID of the logical network.")],
+) -> LogicalNetworkDetail:
     """Retrieve detailed configuration for a logical network."""
     return get_logical_network_tool(name_or_id=name_or_id)
 
@@ -3498,13 +4796,22 @@ def ovirt_network_get(name_or_id: str) -> LogicalNetworkDetail:
     ),
 )
 def ovirt_network_create(
-    name: str,
-    data_center: str,
-    vlan_id: int | None = None,
-    mtu: int | None = None,
-    description: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name: Annotated[str, Field(description="Name for the logical network.")],
+    data_center: Annotated[str, Field(description="Name or UUID of the parent Data Center.")],
+    vlan_id: Annotated[
+        int | None, Field(description="Optional 802.1Q VLAN encapsulation tag (1-4094).")
+    ] = None,
+    mtu: Annotated[
+        int | None,
+        Field(description="Optional MTU payload size (e.g. 1500, 9000 for jumbo frames)."),
+    ] = None,
+    description: Annotated[str | None, Field(description="Optional descriptive text.")] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate network creation without creating it.")
+    ] = False,
 ) -> LogicalNetworkResult:
     """Create a new logical network."""
     return create_logical_network_tool(
@@ -3526,10 +4833,14 @@ def ovirt_network_create(
     ),
 )
 def ovirt_network_delete(
-    name_or_id: str,
-    data_center: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Network name or UUID.")],
+    data_center: Annotated[
+        str | None, Field(description="Optional Data Center name or UUID scoping the search.")
+    ] = None,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe-mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate network deletion without deleting it.")
+    ] = False,
 ) -> LogicalNetworkResult:
     """Delete a logical network."""
     return delete_logical_network_tool(
@@ -3549,7 +4860,11 @@ def ovirt_network_delete(
     name="ovirt_tag_list",
     description="List hierarchical inventory tags in the oVirt / OLVM virtualization environment.",
 )
-def ovirt_tag_list(search: str | None = None) -> list[TagSummary]:
+def ovirt_tag_list(
+    search: Annotated[
+        str | None, Field(description="Optional search query (e.g. 'name=prod*').")
+    ] = None,
+) -> list[TagSummary]:
     """List inventory tags."""
     return list_tags_tool(search=search)
 
@@ -3562,11 +4877,18 @@ def ovirt_tag_list(search: str | None = None) -> list[TagSummary]:
     ),
 )
 def ovirt_tag_create(
-    name: str,
-    description: str | None = None,
-    parent: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name: Annotated[str, Field(description="Name for the new tag.")],
+    description: Annotated[str | None, Field(description="Optional descriptive text.")] = None,
+    parent: Annotated[
+        str | None,
+        Field(description="Optional parent tag name or UUID to create a hierarchical nested tag."),
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate tag creation without creating it.")
+    ] = False,
 ) -> TagResult:
     """Create a new inventory tag."""
     return create_tag_tool(
@@ -3586,9 +4908,11 @@ def ovirt_tag_create(
     ),
 )
 def ovirt_tag_delete(
-    name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Tag name or UUID.")],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe-mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate tag deletion without deleting it.")
+    ] = False,
 ) -> TagResult:
     """Delete an inventory tag."""
     return delete_tag_tool(
@@ -3603,10 +4927,14 @@ def ovirt_tag_delete(
     description="Assign an inventory tag to a virtual machine. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_vm_tag_assign(
-    vm_name_or_id: str,
-    tag_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    vm_name_or_id: Annotated[str, Field(description="Name or UUID of the virtual machine.")],
+    tag_name_or_id: Annotated[str, Field(description="Name or UUID of the tag to assign.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate tag assignment without modifying the VM.")
+    ] = False,
 ) -> TagAssignmentResult:
     """Assign an inventory tag to a VM."""
     return assign_vm_tag_tool(
@@ -3622,10 +4950,14 @@ def ovirt_vm_tag_assign(
     description="Unassign an inventory tag from a virtual machine. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_vm_tag_unassign(
-    vm_name_or_id: str,
-    tag_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    vm_name_or_id: Annotated[str, Field(description="Name or UUID of the virtual machine.")],
+    tag_name_or_id: Annotated[str, Field(description="Name or UUID of the tag to detach.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate tag unassignment without modifying the VM.")
+    ] = False,
 ) -> TagAssignmentResult:
     """Unassign an inventory tag from a VM."""
     return unassign_vm_tag_tool(
@@ -3641,10 +4973,14 @@ def ovirt_vm_tag_unassign(
     description="Assign an inventory tag to a hypervisor host. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_host_tag_assign(
-    host_name_or_id: str,
-    tag_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    host_name_or_id: Annotated[str, Field(description="Name or UUID of the hypervisor host.")],
+    tag_name_or_id: Annotated[str, Field(description="Name or UUID of the tag to assign.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate tag assignment without modifying the host.")
+    ] = False,
 ) -> TagAssignmentResult:
     """Assign an inventory tag to a host."""
     return assign_host_tag_tool(
@@ -3660,10 +4996,14 @@ def ovirt_host_tag_assign(
     description="Unassign an inventory tag from a hypervisor host. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_host_tag_unassign(
-    host_name_or_id: str,
-    tag_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    host_name_or_id: Annotated[str, Field(description="Name or UUID of the hypervisor host.")],
+    tag_name_or_id: Annotated[str, Field(description="Name or UUID of the tag to detach.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate tag unassignment without modifying the host.")
+    ] = False,
 ) -> TagAssignmentResult:
     """Unassign an inventory tag from a host."""
     return unassign_host_tag_tool(
@@ -3678,7 +5018,9 @@ def ovirt_host_tag_unassign(
     name="ovirt_user_tag_list",
     description="List inventory tags assigned to an oVirt / OLVM user.",
 )
-def ovirt_user_tag_list(user_name_or_id: str) -> list[TagSummary]:
+def ovirt_user_tag_list(
+    user_name_or_id: Annotated[str, Field(description="Username or UUID of the user.")],
+) -> list[TagSummary]:
     """List inventory tags assigned to a user."""
     return list_user_tags_tool(user_name_or_id=user_name_or_id)
 
@@ -3688,10 +5030,14 @@ def ovirt_user_tag_list(user_name_or_id: str) -> list[TagSummary]:
     description="Assign an inventory tag to an oVirt / OLVM user. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_user_tag_assign(
-    user_name_or_id: str,
-    tag_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    user_name_or_id: Annotated[str, Field(description="Username or UUID of the user.")],
+    tag_name_or_id: Annotated[str, Field(description="Name or UUID of the tag to assign.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate tag assignment without modifying the user.")
+    ] = False,
 ) -> TagAssignmentResult:
     """Assign an inventory tag to a user."""
     return assign_user_tag_tool(
@@ -3707,10 +5053,14 @@ def ovirt_user_tag_assign(
     description="Unassign an inventory tag from an oVirt / OLVM user. Supports dry_run and safe-mode confirmation.",
 )
 def ovirt_user_tag_unassign(
-    user_name_or_id: str,
-    tag_name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    user_name_or_id: Annotated[str, Field(description="Username or UUID of the user.")],
+    tag_name_or_id: Annotated[str, Field(description="Name or UUID of the tag to unassign.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate tag unassignment without modifying the user.")
+    ] = False,
 ) -> TagAssignmentResult:
     """Unassign an inventory tag from a user."""
     return unassign_user_tag_tool(
@@ -3734,12 +5084,24 @@ def ovirt_user_tag_unassign(
     ),
 )
 def ovirt_host_bond_create(
-    host_name_or_id: str,
-    bond_name: str,
-    slaves: list[str],
-    mode: str = "active-backup",
-    confirm: bool = False,
-    dry_run: bool = False,
+    host_name_or_id: Annotated[str, Field(description="Name or UUID of the hypervisor host.")],
+    bond_name: Annotated[str, Field(description="Name for the bond device (e.g. 'bond0').")],
+    slaves: Annotated[
+        list[str],
+        Field(description="List of physical NIC names to enslave (e.g. ['eth1', 'eth2'])."),
+    ],
+    mode: Annotated[
+        str,
+        Field(
+            description="Bonding mode policy ('active-backup' / mode 1, '802.3ad' / mode 4 LACP, 'balance-rr' / mode 0)."
+        ),
+    ] = "active-backup",
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates configuration without creating bond.")
+    ] = False,
 ) -> HostBondResult:
     """Create a network bond interface on a host."""
     return create_host_bond_tool(
@@ -3760,10 +5122,12 @@ def ovirt_host_bond_create(
     ),
 )
 def ovirt_host_bond_delete(
-    host_name_or_id: str,
-    bond_name: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    host_name_or_id: Annotated[str, Field(description="Name or UUID of the hypervisor host.")],
+    bond_name: Annotated[str, Field(description="Name of the bond to dismantle (e.g. 'bond0').")],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe-mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates bond removal eligibility without executing.")
+    ] = False,
 ) -> HostBondResult:
     """Delete a network bond interface from a host."""
     return delete_host_bond_tool(
@@ -3784,10 +5148,23 @@ def ovirt_host_bond_delete(
     ),
 )
 def ovirt_system_events(
-    max_events: int = 50,
-    severity: str | None = None,
-    search: str | None = None,
-    from_event_id: int | None = None,
+    max_events: Annotated[
+        int, Field(description="Maximum number of events to return (default: 50, max: 500).")
+    ] = 50,
+    severity: Annotated[
+        str | None,
+        Field(description="Optional severity filter ('normal', 'warning', 'error', 'alert')."),
+    ] = None,
+    search: Annotated[
+        str | None,
+        Field(
+            description="Optional search query string (e.g. 'type = ...', keywords, or entity filters)."
+        ),
+    ] = None,
+    from_event_id: Annotated[
+        int | None,
+        Field(description="Optional event ID to fetch events starting after this sequence ID."),
+    ] = None,
 ) -> list[SystemEvent]:
     """Retrieve global system audit events and diagnostic logs."""
     return list_system_events_tool(
@@ -3809,8 +5186,12 @@ def ovirt_system_events(
     ),
 )
 def ovirt_user_list(
-    search: str | None = None,
-    max_results: int = 100,
+    search: Annotated[
+        str | None, Field(description="Optional oVirt search query (e.g. 'usrname = admin*').")
+    ] = None,
+    max_results: Annotated[
+        int, Field(description="Maximum number of users to return (default: 100).")
+    ] = 100,
 ) -> list[UserSummary]:
     """List users registered in oVirt / OLVM."""
     return list_users_tool(search=search, max_results=max_results)
@@ -3824,7 +5205,7 @@ def ovirt_user_list(
     ),
 )
 def ovirt_user_get(
-    name_or_id: str,
+    name_or_id: Annotated[str, Field(description="Username or UUID of the user.")],
 ) -> UserDetail:
     """Retrieve detailed user account information."""
     return get_user_tool(name_or_id=name_or_id)
@@ -3839,11 +5220,30 @@ def ovirt_user_get(
     ),
 )
 def ovirt_user_add(
-    user_name: str,
-    domain: str,
-    principal: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    user_name: Annotated[
+        str,
+        Field(
+            description="Username in the authorization directory (e.g. 'mcp-service' or 'mcp-user@internal-authz')."
+        ),
+    ],
+    domain: Annotated[
+        str,
+        Field(
+            description="Authorization domain / realm name (e.g. 'internal-authz', 'internal', or corporate LDAP realm)."
+        ),
+    ],
+    principal: Annotated[
+        str | None,
+        Field(
+            description="Optional User Principal Name (UPN) without realm for Active Directory compatibility."
+        ),
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate user registration without adding the user.")
+    ] = False,
 ) -> UserResult:
     """Register a new user from an authorization domain into oVirt."""
     return add_user_tool(
@@ -3864,9 +5264,11 @@ def ovirt_user_add(
     ),
 )
 def ovirt_user_delete(
-    name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Username or UUID of the user to remove.")],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate user deletion without removing the account.")
+    ] = False,
 ) -> UserResult:
     """Remove a user account from oVirt / OLVM."""
     return delete_user_tool(
@@ -3884,7 +5286,10 @@ def ovirt_user_delete(
     ),
 )
 def ovirt_role_list(
-    administrative: bool | None = None,
+    administrative: Annotated[
+        bool | None,
+        Field(description="Optional filter: True for administrator roles, False for user roles."),
+    ] = None,
 ) -> list[RoleSummary]:
     """List authorization roles."""
     return list_roles_tool(administrative=administrative)
@@ -3899,12 +5304,25 @@ def ovirt_role_list(
     ),
 )
 def ovirt_role_add(
-    name: str,
-    description: str | None = None,
-    administrative: bool = False,
-    permits: list[str] | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name: Annotated[str, Field(description="Unique role name.")],
+    description: Annotated[
+        str | None, Field(description="Optional role description explaining its purpose.")
+    ] = None,
+    administrative: Annotated[
+        bool, Field(description="True for an administrative role, False for a regular user role.")
+    ] = False,
+    permits: Annotated[
+        list[str] | None,
+        Field(
+            description="Optional list of permit names to assign (e.g. ['create_vm', 'delete_vm', 'attach_disk'])."
+        ),
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate role creation without creating it.")
+    ] = False,
 ) -> RoleResult:
     """Create a new authorization role."""
     return add_role_tool(
@@ -3926,9 +5344,11 @@ def ovirt_role_add(
     ),
 )
 def ovirt_role_delete(
-    name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Role name or UUID to delete.")],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate role deletion without deleting it.")
+    ] = False,
 ) -> RoleResult:
     """Delete a custom authorization role."""
     return delete_role_tool(
@@ -3946,8 +5366,16 @@ def ovirt_role_delete(
     ),
 )
 def ovirt_permission_list(
-    user_name_or_id: str | None = None,
-    role_name_or_id: str | None = None,
+    user_name_or_id: Annotated[
+        str | None,
+        Field(
+            description="Optional user display name or UUID to inspect permissions for a single user."
+        ),
+    ] = None,
+    role_name_or_id: Annotated[
+        str | None,
+        Field(description="Optional role name (e.g. 'SuperUser', 'PowerUserRole') or UUID filter."),
+    ] = None,
 ) -> list[PermissionSummary]:
     """List authorization permissions across the system or for a specific user/role."""
     return list_permissions_tool(
@@ -3964,12 +5392,32 @@ def ovirt_permission_list(
     ),
 )
 def ovirt_permission_add(
-    user_name_or_id: str,
-    role_name_or_id: str,
-    target_type: str = "system",
-    target_name_or_id: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    user_name_or_id: Annotated[str, Field(description="Username or UUID of the target user.")],
+    role_name_or_id: Annotated[
+        str,
+        Field(
+            description="Name or UUID of the role to assign (e.g. 'UserRole', 'PowerUserRole', 'SuperUser')."
+        ),
+    ],
+    target_type: Annotated[
+        str,
+        Field(
+            description="Target entity type: 'system', 'data_center', 'cluster', 'vm', or 'storage_domain'."
+        ),
+    ] = "system",
+    target_name_or_id: Annotated[
+        str | None,
+        Field(
+            description="Display name or UUID of target entity (None when target_type='system')."
+        ),
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(description="If True, validate permission grant without creating the permission."),
+    ] = False,
 ) -> PermissionResult:
     """Grant an authorization role to a user on a target entity or system-wide."""
     return add_permission_tool(
@@ -3990,9 +5438,11 @@ def ovirt_permission_add(
     ),
 )
 def ovirt_permission_remove(
-    permission_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    permission_id: Annotated[str, Field(description="UUID of the permission grant to revoke.")],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validate permission revocation without deleting it.")
+    ] = False,
 ) -> PermissionResult:
     """Revoke an authorization permission grant."""
     return remove_permission_tool(
@@ -4013,8 +5463,13 @@ def ovirt_permission_remove(
     ),
 )
 def ovirt_vm_pool_list(
-    cluster: str | None = None,
-    search: str | None = None,
+    cluster: Annotated[
+        str | None, Field(description="Optional cluster name or UUID filter.")
+    ] = None,
+    search: Annotated[
+        str | None,
+        Field(description="Optional oVirt search query expression (e.g. 'name=desktop*')."),
+    ] = None,
 ) -> list[VmPoolSummary]:
     """List Virtual Machine Pools."""
     return list_vm_pools_tool(cluster=cluster, search=search)
@@ -4027,7 +5482,9 @@ def ovirt_vm_pool_list(
         "and names of member virtual machines for a specific VM Pool."
     ),
 )
-def ovirt_vm_pool_get(name_or_id: str) -> VmPoolDetail:
+def ovirt_vm_pool_get(
+    name_or_id: Annotated[str, Field(description="VM Pool name or UUID.")],
+) -> VmPoolDetail:
     """Retrieve detailed specification and member VMs for a VM Pool."""
     return get_vm_pool_tool(name_or_id=name_or_id)
 
@@ -4041,16 +5498,29 @@ def ovirt_vm_pool_get(name_or_id: str) -> VmPoolDetail:
     ),
 )
 def ovirt_vm_pool_create(
-    name: str,
-    cluster: str,
-    template: str,
-    size: int = 1,
-    prestarted_vms: int = 0,
-    max_user_vms: int = 1,
-    description: str | None = None,
-    pool_type: str = "automatic",
-    confirm: bool = False,
-    dry_run: bool = False,
+    name: Annotated[str, Field(description="Unique name for the VM pool.")],
+    cluster: Annotated[str, Field(description="Target Cluster name or UUID.")],
+    template: Annotated[str, Field(description="Source Template name or UUID.")],
+    size: Annotated[
+        int, Field(description="Total number of VMs to provision in the pool (default: 1).")
+    ] = 1,
+    prestarted_vms: Annotated[
+        int,
+        Field(
+            description="Number of VMs kept booted and ready for instantaneous access (default: 0)."
+        ),
+    ] = 0,
+    max_user_vms: Annotated[
+        int, Field(description="Maximum VMs a single user may acquire simultaneously (default: 1).")
+    ] = 1,
+    description: Annotated[str | None, Field(description="Optional pool description.")] = None,
+    pool_type: Annotated[
+        str, Field(description="'automatic' (stateless refresh upon return) or 'manual'.")
+    ] = "automatic",
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates parameters without creating the pool.")
+    ] = False,
 ) -> VmPoolResult:
     """Create a new Virtual Machine Pool."""
     return create_vm_pool_tool(
@@ -4075,13 +5545,17 @@ def ovirt_vm_pool_create(
     ),
 )
 def ovirt_vm_pool_update(
-    name_or_id: str,
-    size: int | None = None,
-    prestarted_vms: int | None = None,
-    max_user_vms: int | None = None,
-    description: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="VM Pool name or UUID.")],
+    size: Annotated[int | None, Field(description="New total number of VMs in the pool.")] = None,
+    prestarted_vms: Annotated[
+        int | None, Field(description="New number of prestarted standby VMs.")
+    ] = None,
+    max_user_vms: Annotated[int | None, Field(description="New maximum VMs per user.")] = None,
+    description: Annotated[str | None, Field(description="New description.")] = None,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates parameters without updating the pool.")
+    ] = False,
 ) -> VmPoolResult:
     """Update Virtual Machine Pool parameters."""
     return update_vm_pool_tool(
@@ -4103,9 +5577,11 @@ def ovirt_vm_pool_update(
     ),
 )
 def ovirt_vm_pool_delete(
-    name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="VM Pool name or UUID to remove.")],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates pool existence without deleting it.")
+    ] = False,
 ) -> VmPoolResult:
     """Delete a Virtual Machine Pool."""
     return delete_vm_pool_tool(name_or_id=name_or_id, confirm=confirm, dry_run=dry_run)
@@ -4119,9 +5595,11 @@ def ovirt_vm_pool_delete(
     ),
 )
 def ovirt_vm_pool_allocate_vm(
-    name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="VM Pool name or UUID.")],
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates pool existence without allocating a VM.")
+    ] = False,
 ) -> VmPoolResult:
     """Allocate an available virtual machine from a VM Pool."""
     return allocate_vm_pool_vm_tool(name_or_id=name_or_id, confirm=confirm, dry_run=dry_run)
@@ -4131,7 +5609,9 @@ def ovirt_vm_pool_allocate_vm(
     name="ovirt_vm_checkpoint_list",
     description=("List all CBT (Changed Block Tracking) checkpoints for a virtual machine."),
 )
-def ovirt_vm_checkpoint_list(vm_name_or_id: str) -> list[VmCheckpointInfo]:
+def ovirt_vm_checkpoint_list(
+    vm_name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
+) -> list[VmCheckpointInfo]:
     """List all CBT checkpoints for a virtual machine."""
     return list_vm_checkpoints_tool(vm_name_or_id=vm_name_or_id)
 
@@ -4141,8 +5621,8 @@ def ovirt_vm_checkpoint_list(vm_name_or_id: str) -> list[VmCheckpointInfo]:
     description=("Get details of a specific CBT checkpoint on a virtual machine."),
 )
 def ovirt_vm_checkpoint_get(
-    vm_name_or_id: str,
-    checkpoint_id: str,
+    vm_name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
+    checkpoint_id: Annotated[str, Field(description="UUID of the checkpoint to inspect.")],
 ) -> VmCheckpointInfo:
     """Get details of a specific CBT checkpoint."""
     return get_vm_checkpoint_tool(
@@ -4159,10 +5639,14 @@ def ovirt_vm_checkpoint_get(
     ),
 )
 def ovirt_vm_checkpoint_delete(
-    vm_name_or_id: str,
-    checkpoint_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    vm_name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
+    checkpoint_id: Annotated[str, Field(description="UUID of the checkpoint to delete.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP Safe Mode is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates preconditions without deleting the checkpoint.")
+    ] = False,
 ) -> BackupOperationResult:
     """Delete a CBT checkpoint from a virtual machine."""
     return delete_vm_checkpoint_tool(
@@ -4177,7 +5661,9 @@ def ovirt_vm_checkpoint_delete(
     name="ovirt_vm_backup_list",
     description=("List all backup sessions (active or completed) for a virtual machine."),
 )
-def ovirt_vm_backup_list(vm_name_or_id: str) -> list[VmBackupInfo]:
+def ovirt_vm_backup_list(
+    vm_name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
+) -> list[VmBackupInfo]:
     """List all backup sessions for a virtual machine."""
     return list_vm_backups_tool(vm_name_or_id=vm_name_or_id)
 
@@ -4187,8 +5673,8 @@ def ovirt_vm_backup_list(vm_name_or_id: str) -> list[VmBackupInfo]:
     description=("Get details and current phase of a specific VM backup session."),
 )
 def ovirt_vm_backup_get(
-    vm_name_or_id: str,
-    backup_id: str,
+    vm_name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
+    backup_id: Annotated[str, Field(description="UUID of the backup session.")],
 ) -> VmBackupInfo:
     """Get details of a specific VM backup session."""
     return get_vm_backup_tool(
@@ -4205,12 +5691,29 @@ def ovirt_vm_backup_get(
     ),
 )
 def ovirt_vm_backup_start(
-    vm_name_or_id: str,
-    from_checkpoint_id: str | None = None,
-    disk_ids: list[str] | None = None,
-    description: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    vm_name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
+    from_checkpoint_id: Annotated[
+        str | None,
+        Field(
+            description="UUID of previous checkpoint for incremental backup (None for full backup)."
+        ),
+    ] = None,
+    disk_ids: Annotated[
+        list[str] | None,
+        Field(
+            description="Optional list of disk UUIDs to include. If omitted, all VM disks are backed up."
+        ),
+    ] = None,
+    description: Annotated[
+        str | None, Field(description="Optional comment or description for this backup.")
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP Safe Mode is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(description="If True, validates preconditions without starting the backup session."),
+    ] = False,
 ) -> BackupOperationResult:
     """Initiate a live VM backup session."""
     return start_vm_backup_tool(
@@ -4231,10 +5734,17 @@ def ovirt_vm_backup_start(
     ),
 )
 def ovirt_vm_backup_finalize(
-    vm_name_or_id: str,
-    backup_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    vm_name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
+    backup_id: Annotated[str, Field(description="UUID of the backup session to finalize.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP Safe Mode is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, validates preconditions without finalizing the backup session."
+        ),
+    ] = False,
 ) -> BackupOperationResult:
     """Finalize a VM backup session."""
     return finalize_vm_backup_tool(
@@ -4253,8 +5763,13 @@ def ovirt_vm_backup_finalize(
     ),
 )
 def ovirt_job_list(
-    status: str | None = None,
-    max_jobs: int = 50,
+    status: Annotated[
+        str | None,
+        Field(description="Optional status filter ('started', 'finished', 'failed', 'aborted')."),
+    ] = None,
+    max_jobs: Annotated[
+        int, Field(description="Maximum number of jobs to return (default: 50).")
+    ] = 50,
 ) -> list[JobSummary]:
     """List asynchronous engine jobs."""
     return list_jobs_tool(status=status, max_jobs=max_jobs)
@@ -4267,7 +5782,7 @@ def ovirt_job_list(
     ),
 )
 def ovirt_job_get(
-    job_id: str,
+    job_id: Annotated[str, Field(description="The UUID of the job to inspect.")],
 ) -> JobDetail:
     """Get detailed asynchronous engine job information and progress steps."""
     return get_job_tool(job_id=job_id)
@@ -4281,7 +5796,9 @@ def ovirt_job_get(
     ),
 )
 def ovirt_disk_get(
-    name_or_id: str,
+    name_or_id: Annotated[
+        str, Field(description="Name/alias or UUID of the virtual disk to retrieve.")
+    ],
 ) -> DiskDetail:
     """Retrieve detailed virtual disk information."""
     return get_disk_tool(name_or_id=name_or_id)
@@ -4295,9 +5812,18 @@ def ovirt_disk_get(
     ),
 )
 def ovirt_disk_delete(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[
+        str, Field(description="Name/alias or UUID of the virtual disk to delete.")
+    ],
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, simulates deletion and validates state without deleting the disk."
+        ),
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
 ) -> DiskDeleteResult:
     """Delete a virtual disk."""
     return delete_disk_tool(name_or_id=name_or_id, dry_run=dry_run, confirm=confirm)
@@ -4311,14 +5837,31 @@ def ovirt_disk_delete(
     ),
 )
 def ovirt_disk_update(
-    name_or_id: str,
-    alias: str | None = None,
-    description: str | None = None,
-    wipe_after_delete: bool | None = None,
-    shareable: bool | None = None,
-    read_only: bool | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[
+        str, Field(description="Alias (name) or UUID of the virtual disk to update.")
+    ],
+    alias: Annotated[
+        str | None, Field(description="Optional new display name / alias for the disk.")
+    ] = None,
+    description: Annotated[
+        str | None, Field(description="Optional updated description text.")
+    ] = None,
+    wipe_after_delete: Annotated[
+        bool | None, Field(description="Whether to zero-out / scrub disk blocks upon deletion.")
+    ] = None,
+    shareable: Annotated[
+        bool | None,
+        Field(description="Whether the disk can be attached to multiple VMs simultaneously."),
+    ] = None,
+    read_only: Annotated[
+        bool | None, Field(description="Whether the disk is attached in read-only mode.")
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates changes without applying them.")
+    ] = False,
 ) -> DiskDetail:
     """Update virtual disk attributes."""
     return update_disk_tool(
@@ -4342,15 +5885,39 @@ def ovirt_disk_update(
     ),
 )
 def ovirt_vm_clone(
-    source_name_or_id: str,
-    new_name: str,
-    cluster: str | None = None,
-    storage_domain: str | None = None,
-    discard_snapshots: bool = False,
-    wait: bool = False,
-    timeout_seconds: int = 120,
-    dry_run: bool = False,
-    confirm: bool = False,
+    source_name_or_id: Annotated[
+        str, Field(description="Name or UUID of the source virtual machine to clone.")
+    ],
+    new_name: Annotated[str, Field(description="Name of the new cloned virtual machine.")],
+    cluster: Annotated[
+        str | None,
+        Field(description="Optional target cluster name or UUID. Defaults to source VM's cluster."),
+    ] = None,
+    storage_domain: Annotated[
+        str | None,
+        Field(
+            description="Optional target storage domain name or UUID where cloned disks will reside."
+        ),
+    ] = None,
+    discard_snapshots: Annotated[
+        bool, Field(description="If True, snapshots are collapsed into a single active image.")
+    ] = False,
+    wait: Annotated[
+        bool,
+        Field(
+            description="If True, waits synchronously until the cloned VM finishes provisioning and is down (unlocked)."
+        ),
+    ] = False,
+    timeout_seconds: Annotated[
+        int, Field(description="Maximum seconds to wait when wait=True (default 120s).")
+    ] = 120,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="If True, simulates validation and compatibility without executing clone."
+        ),
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
 ) -> VmCloneResult:
     """Clone an existing virtual machine."""
     return clone_vm_tool(
@@ -4376,25 +5943,71 @@ def ovirt_vm_clone(
     ),
 )
 def ovirt_cluster_create(
-    name: str,
-    data_center: str,
-    cpu_type: str | None = None,
-    description: str | None = None,
-    comment: str | None = None,
-    compatibility_version: str | None = None,
-    scheduling_policy_id: str | None = None,
-    scheduling_policy_name: str | None = None,
-    scheduling_policy_properties: dict[str, str] | None = None,
-    ballooning_enabled: bool | None = None,
-    ha_reservation: bool | None = None,
-    ksm_enabled: bool | None = None,
-    fencing_enabled: bool | None = None,
-    switch_type: str | None = None,
-    memory_overcommit_percent: int | None = None,
-    error_handling: str | None = None,
-    mac_pool_id: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name: Annotated[str, Field(description="Name of the new cluster.")],
+    data_center: Annotated[str, Field(description="Name or UUID of the parent Data Center.")],
+    cpu_type: Annotated[
+        str | None,
+        Field(description="Optional CPU type (e.g. 'Intel SandyBridge Family', 'AMD EPYC')."),
+    ] = None,
+    description: Annotated[
+        str | None, Field(description="Optional description for the cluster.")
+    ] = None,
+    comment: Annotated[str | None, Field(description="Optional free-text comment.")] = None,
+    compatibility_version: Annotated[
+        str | None, Field(description="Optional compatibility version string (e.g. '4.7').")
+    ] = None,
+    scheduling_policy_id: Annotated[
+        str | None, Field(description="UUID of workload placement scheduling policy.")
+    ] = None,
+    scheduling_policy_name: Annotated[
+        str | None,
+        Field(description="Name of scheduling policy (e.g. 'evenly_distributed', 'power_saving')."),
+    ] = None,
+    scheduling_policy_properties: Annotated[
+        dict[str, str] | None,
+        Field(
+            description="Key-value threshold properties for scheduling policy (e.g. HighUtilization, LowUtilization)."
+        ),
+    ] = None,
+    ballooning_enabled: Annotated[
+        bool | None,
+        Field(description="Enable or disable memory ballooning optimization for the cluster."),
+    ] = None,
+    ha_reservation: Annotated[
+        bool | None,
+        Field(description="Enable or disable High Availability hardware capacity reservation."),
+    ] = None,
+    ksm_enabled: Annotated[
+        bool | None,
+        Field(description="Enable or disable Kernel Samepage Merging (KSM) memory de-duplication."),
+    ] = None,
+    fencing_enabled: Annotated[
+        bool | None,
+        Field(description="Whether host IPMI/power fencing is enabled for the cluster."),
+    ] = None,
+    switch_type: Annotated[
+        str | None, Field(description="Virtual network switch framework ('legacy' or 'ovs').")
+    ] = None,
+    memory_overcommit_percent: Annotated[
+        int | None,
+        Field(description="Memory overcommit allowance percentage (e.g. 100, 150, 200)."),
+    ] = None,
+    error_handling: Annotated[
+        str | None,
+        Field(
+            description="Strategy upon VM deployment error ('migrate', 'do_not_migrate', 'migrate_highly_available')."
+        ),
+    ] = None,
+    mac_pool_id: Annotated[
+        str | None, Field(description="UUID of default MAC address pool.")
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        Field(description="If True, validates configuration and pre-conditions without creating."),
+    ] = False,
 ) -> ClusterOperationResult:
     """Create a new virtualization cluster."""
     return create_cluster_tool(
@@ -4429,9 +6042,13 @@ def ovirt_cluster_create(
     ),
 )
 def ovirt_cluster_delete(
-    name_or_id: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Name or UUID of the cluster to remove.")],
+    dry_run: Annotated[
+        bool, Field(description="If True, simulates validation without removing the cluster.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
 ) -> ClusterOperationResult:
     """Delete an empty virtualization cluster."""
     return delete_cluster_tool(name_or_id=name_or_id, dry_run=dry_run, confirm=confirm)
@@ -4442,14 +6059,34 @@ def ovirt_cluster_delete(
     description="Create a new Data Center in oVirt / OLVM with shared or local storage configuration.",
 )
 def ovirt_datacenter_create(
-    name: str,
-    local_storage: bool = False,
-    description: str | None = None,
-    comment: str | None = None,
-    compatibility_version: str | None = None,
-    quota_mode: str | None = "disabled",
-    confirm: bool = False,
-    dry_run: bool = False,
+    name: Annotated[str, Field(description="Name of the new Data Center.")],
+    local_storage: Annotated[
+        bool,
+        Field(
+            description="If True, configures the Data Center for local storage domains instead of shared storage."
+        ),
+    ] = False,
+    description: Annotated[
+        str | None, Field(description="Optional description of the Data Center.")
+    ] = None,
+    comment: Annotated[
+        str | None, Field(description="Optional comment on the Data Center.")
+    ] = None,
+    compatibility_version: Annotated[
+        str | None, Field(description="Optional compatibility version string (e.g. '4.7').")
+    ] = None,
+    quota_mode: Annotated[
+        str | None,
+        Field(
+            description="Quota enforcement mode ('audit', 'enabled', 'disabled'). Default is 'disabled'."
+        ),
+    ] = "disabled",
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates configuration without creating.")
+    ] = False,
 ) -> DataCenterOperationResult:
     """Create a new Data Center."""
     return create_datacenter_tool(
@@ -4473,10 +6110,19 @@ def ovirt_datacenter_create(
     ),
 )
 def ovirt_datacenter_delete(
-    name_or_id: str,
-    force: bool = False,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Name or UUID of the Data Center to remove.")],
+    force: Annotated[
+        bool,
+        Field(
+            description="If True, forces removal even if storage domains or clusters are attached."
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates removal without deleting.")
+    ] = False,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
 ) -> DataCenterOperationResult:
     """Delete a Data Center."""
     return delete_datacenter_tool(
@@ -4492,15 +6138,29 @@ def ovirt_datacenter_delete(
     description="Update settings of an existing Data Center (display name, description, comment, compatibility version, or quota enforcement mode).",
 )
 def ovirt_datacenter_update(
-    name_or_id: str,
-    name: str | None = None,
-    description: str | None = None,
-    comment: str | None = None,
-    compatibility_version: str | None = None,
-    quota_mode: str | None = None,
-    mac_pool_id: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Name or UUID of the Data Center to update.")],
+    name: Annotated[
+        str | None, Field(description="Optional new display name for the Data Center.")
+    ] = None,
+    description: Annotated[
+        str | None, Field(description="Optional updated description text.")
+    ] = None,
+    comment: Annotated[str | None, Field(description="Optional administrative comment.")] = None,
+    compatibility_version: Annotated[
+        str | None, Field(description="Optional compatibility level (e.g. '4.7').")
+    ] = None,
+    quota_mode: Annotated[
+        str | None, Field(description="Quota enforcement mode ('disabled', 'audit', 'enabled').")
+    ] = None,
+    mac_pool_id: Annotated[
+        str | None, Field(description="Optional UUID of the default MAC address pool.")
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates parameters without applying changes.")
+    ] = False,
 ) -> DataCenterDetail:
     """Update Data Center configuration."""
     return update_datacenter_tool(
@@ -4524,15 +6184,35 @@ def ovirt_datacenter_update(
     ),
 )
 def ovirt_host_update(
-    name_or_id: str,
-    name: str | None = None,
-    comment: str | None = None,
-    cluster: str | None = None,
-    address: str | None = None,
-    ssh_port: int | None = None,
-    spm_priority: int | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Current name or UUID of the host.")],
+    name: Annotated[
+        str | None, Field(description="Optional new display name for the host.")
+    ] = None,
+    comment: Annotated[
+        str | None, Field(description="Optional updated comment for the host.")
+    ] = None,
+    cluster: Annotated[
+        str | None,
+        Field(
+            description="Optional target cluster name or UUID to move the host to (host must be in maintenance)."
+        ),
+    ] = None,
+    address: Annotated[
+        str | None, Field(description="Optional new IP address or FQDN for the host.")
+    ] = None,
+    ssh_port: Annotated[
+        int | None, Field(description="Optional custom SSH management port.")
+    ] = None,
+    spm_priority: Annotated[
+        int | None,
+        Field(description="Optional Storage Pool Manager (SPM) priority score (1-10, default 5)."),
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates changes without applying them.")
+    ] = False,
 ) -> HostDetail:
     """Update hypervisor host configuration."""
     return update_host_tool(
@@ -4556,14 +6236,22 @@ def ovirt_host_update(
     ),
 )
 def ovirt_network_update(
-    name_or_id: str,
-    name: str | None = None,
-    description: str | None = None,
-    comment: str | None = None,
-    vlan_tag: int | None = None,
-    mtu: int | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Name or UUID of the logical network to update.")],
+    name: Annotated[str | None, Field(description="Optional updated name for the network.")] = None,
+    description: Annotated[str | None, Field(description="Optional updated description.")] = None,
+    comment: Annotated[str | None, Field(description="Optional updated comment.")] = None,
+    vlan_tag: Annotated[
+        int | None, Field(description="Optional updated 802.1Q VLAN ID (0-4094).")
+    ] = None,
+    mtu: Annotated[
+        int | None, Field(description="Optional updated MTU in bytes (e.g. 1500 or 9000).")
+    ] = None,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required when MCP_SAFE_MODE is enabled.")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates update parameters without applying changes.")
+    ] = False,
 ) -> LogicalNetworkDetail:
     """Update logical network configuration."""
     return update_logical_network_tool(
@@ -4583,12 +6271,16 @@ def ovirt_network_update(
     description="Update virtual machine template properties (name, description, or comment).",
 )
 def ovirt_template_update(
-    name_or_id: str,
-    name: str | None = None,
-    description: str | None = None,
-    comment: str | None = None,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Name or UUID of the template to update.")],
+    name: Annotated[
+        str | None, Field(description="Optional updated name for the template.")
+    ] = None,
+    description: Annotated[str | None, Field(description="Optional updated description.")] = None,
+    comment: Annotated[str | None, Field(description="Optional updated comment.")] = None,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe-mode.")] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates update parameters without applying changes.")
+    ] = False,
 ) -> TemplateDetail:
     """Update virtual machine template properties."""
     return update_template_tool(
@@ -4610,14 +6302,22 @@ def ovirt_template_update(
     ),
 )
 def ovirt_storage_domain_update(
-    name_or_id: str,
-    name: str | None = None,
-    description: str | None = None,
-    comment: str | None = None,
-    warning_low_space_indicator: int | None = None,
-    critical_space_action_blocker: int | None = None,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Name or UUID of the Storage Domain to update.")],
+    name: Annotated[
+        str | None, Field(description="Optional updated name for the Storage Domain.")
+    ] = None,
+    description: Annotated[str | None, Field(description="Optional updated description.")] = None,
+    comment: Annotated[str | None, Field(description="Optional updated comment.")] = None,
+    warning_low_space_indicator: Annotated[
+        int | None, Field(description="Low space warning threshold in percent (0-100).")
+    ] = None,
+    critical_space_action_blocker: Annotated[
+        int | None, Field(description="Critical space blocking threshold in GB.")
+    ] = None,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates update parameters without applying changes.")
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe-mode.")] = False,
 ) -> StorageDomainDetail:
     """Update Storage Domain attributes."""
     return update_storage_domain_tool(
@@ -4637,13 +6337,24 @@ def ovirt_storage_domain_update(
     description="Convert a virtual disk format between COW (qcow2) and RAW, and set sparse preallocation.",
 )
 def ovirt_disk_convert(
-    name_or_id: str,
-    target_format: str,
-    sparse: bool | None = None,
-    wait: bool = False,
-    timeout_seconds: int = 300,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the virtual disk.")],
+    target_format: Annotated[
+        str, Field(description="Desired target disk format: 'cow' (qcow2) or 'raw'.")
+    ],
+    sparse: Annotated[
+        bool | None,
+        Field(
+            description="Optional allocation policy: True for thin-provisioned / sparse, False for preallocated."
+        ),
+    ] = None,
+    wait: Annotated[
+        bool, Field(description="If True, waits synchronously until conversion completes.")
+    ] = False,
+    timeout_seconds: Annotated[int, Field(description="Maximum time to wait if wait=True.")] = 300,
+    dry_run: Annotated[
+        bool, Field(description="If True, simulates without converting the disk.")
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
 ) -> DiskOperationResult:
     """Convert virtual disk format (cow vs raw) and sparse allocation."""
     return convert_disk_tool(
@@ -4662,9 +6373,13 @@ def ovirt_disk_convert(
     description="Refresh capacity and volume status of a direct LUN virtual disk.",
 )
 def ovirt_disk_lun_refresh(
-    name_or_id: str,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the direct LUN disk.")],
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, simulates without executing refresh.")
+    ] = False,
 ) -> DiskOperationResult:
     """Refresh direct LUN virtual disk."""
     return refresh_disk_lun_tool(
@@ -4679,7 +6394,7 @@ def ovirt_disk_lun_refresh(
     description="List unregistered virtual machines available on a storage domain (for disaster recovery / re-registration).",
 )
 def ovirt_storage_domain_unregistered_vms_list(
-    storage_domain: str,
+    storage_domain: Annotated[str, Field(description="Storage Domain name or UUID.")],
 ) -> list[VmSummary]:
     """List unregistered virtual machines on a storage domain."""
     return list_unregistered_vms_tool(storage_domain=storage_domain)
@@ -4693,14 +6408,24 @@ def ovirt_storage_domain_unregistered_vms_list(
     ),
 )
 def ovirt_storage_domain_unregistered_vm_register(
-    storage_domain: str,
-    vm_id: str,
-    cluster: str,
-    new_name: str | None = None,
-    allow_partial_import: bool = False,
-    reassign_bad_macs: bool = True,
-    dry_run: bool = False,
-    confirm: bool = False,
+    storage_domain: Annotated[
+        str, Field(description="Storage Domain name or UUID where the VM resides.")
+    ],
+    vm_id: Annotated[str, Field(description="UUID of the unregistered virtual machine.")],
+    cluster: Annotated[str, Field(description="Target cluster name or UUID to assign the VM to.")],
+    new_name: Annotated[
+        str | None, Field(description="Optional new display name for the registered VM.")
+    ] = None,
+    allow_partial_import: Annotated[
+        bool, Field(description="If True, allows registering VM even if some disks are missing.")
+    ] = False,
+    reassign_bad_macs: Annotated[
+        bool, Field(description="If True, reassigns conflicting MAC addresses automatically.")
+    ] = True,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates registration parameters without importing.")
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in safe-mode.")] = False,
 ) -> VmCreateResult:
     """Register an unregistered VM into a target cluster."""
     return register_unregistered_vm_tool(
@@ -4720,10 +6445,17 @@ def ovirt_storage_domain_unregistered_vm_register(
     description="Copy logical network setup and NIC configurations from a source host to a target host.",
 )
 def ovirt_host_copy_networks(
-    source_host: str,
-    target_host: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    source_host: Annotated[
+        str, Field(description="Name or UUID of the host to copy network attachments from.")
+    ],
+    target_host: Annotated[
+        str,
+        Field(description="Name or UUID of the host that will receive the network configuration."),
+    ],
+    dry_run: Annotated[
+        bool, Field(description="If True, simulates the action without altering networks.")
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
 ) -> HostLifecycleResult:
     """Copy network configuration between hypervisor hosts."""
     return copy_host_networks_tool(
@@ -4739,12 +6471,24 @@ def ovirt_host_copy_networks(
     description="Approve a newly installed hypervisor host for integration into a cluster.",
 )
 def ovirt_host_approve(
-    name_or_id: str,
-    cluster: str | None = None,
-    activate: bool = True,
-    reboot: bool = True,
-    confirm: bool = False,
-    dry_run: bool = False,
+    name_or_id: Annotated[
+        str, Field(description="Display name or UUID of the pending host to approve.")
+    ],
+    cluster: Annotated[
+        str | None, Field(description="Target cluster name or UUID where the host will be placed.")
+    ] = None,
+    activate: Annotated[
+        bool, Field(description="If True, activates host after approval (defaults to True).")
+    ] = True,
+    reboot: Annotated[
+        bool, Field(description="If True, reboots host after approval (defaults to True).")
+    ] = True,
+    confirm: Annotated[
+        bool, Field(description="Confirmation flag required in Safe Mode (MCP_SAFE_MODE=true).")
+    ] = False,
+    dry_run: Annotated[
+        bool, Field(description="If True, simulates approval without executing it.")
+    ] = False,
 ) -> HostLifecycleResult:
     """Approve a pre-installed hypervisor host."""
     return approve_host_tool(
@@ -4762,12 +6506,26 @@ def ovirt_host_approve(
     description="Manage cluster-wide rolling upgrade (start, stop, or update_progress).",
 )
 def ovirt_cluster_upgrade(
-    name_or_id: str,
-    action: str = "start",
-    percent_complete: int | None = None,
-    correlation_id: str | None = None,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Display name or UUID of the cluster.")],
+    action: Annotated[
+        str, Field(description="Upgrade action: 'start', 'stop', or 'update_progress'.")
+    ] = "start",
+    percent_complete: Annotated[
+        int | None,
+        Field(description="Progress percentage (0-100) when action is 'update_progress'."),
+    ] = None,
+    correlation_id: Annotated[
+        str | None, Field(description="Optional tracking identifier for correlated audit events.")
+    ] = None,
+    dry_run: Annotated[
+        bool, Field(description="If True, simulates without triggering cluster upgrade.")
+    ] = False,
+    confirm: Annotated[
+        bool,
+        Field(
+            description="Confirmation flag required in Safe Mode when starting or stopping upgrade."
+        ),
+    ] = False,
 ) -> ClusterOperationResult:
     """Execute cluster upgrade action (start, stop, update_progress)."""
     return upgrade_cluster_tool(
@@ -4785,7 +6543,7 @@ def ovirt_cluster_upgrade(
     description="List watchdog devices attached to a virtual machine.",
 )
 def ovirt_vm_watchdog_list(
-    name_or_id: str,
+    name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
 ) -> list[VmWatchdogInfo]:
     """List watchdog devices attached to a VM."""
     return list_vm_watchdogs_tool(name_or_id=name_or_id)
@@ -4799,11 +6557,17 @@ def ovirt_vm_watchdog_list(
     ),
 )
 def ovirt_vm_watchdog_add(
-    name_or_id: str,
-    model: str = "i6300esb",
-    action: str = "reset",
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
+    model: Annotated[
+        str, Field(description="Hardware watchdog model ('i6300esb' or 'diag288').")
+    ] = "i6300esb",
+    action: Annotated[
+        str, Field(description="Expiration action ('reset', 'poweroff', 'pause', 'dump', 'none').")
+    ] = "reset",
+    dry_run: Annotated[
+        bool, Field(description="If True, simulates without adding the watchdog.")
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
 ) -> VmHardwareResult:
     """Add a watchdog device to a virtual machine."""
     return add_vm_watchdog_tool(
@@ -4820,10 +6584,17 @@ def ovirt_vm_watchdog_add(
     description="Remove a watchdog device from a virtual machine.",
 )
 def ovirt_vm_watchdog_remove(
-    name_or_id: str,
-    watchdog_id: str | None = None,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
+    watchdog_id: Annotated[
+        str | None,
+        Field(
+            description="Optional UUID of watchdog device. If omitted, removes first configured watchdog."
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool, Field(description="If True, simulates without removing the watchdog.")
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
 ) -> VmHardwareResult:
     """Remove a watchdog device from a virtual machine."""
     return remove_vm_watchdog_tool(
@@ -4839,7 +6610,7 @@ def ovirt_vm_watchdog_remove(
     description="List physical host devices (SR-IOV, GPU, PCI passthrough) attached to a virtual machine.",
 )
 def ovirt_vm_host_device_list(
-    name_or_id: str,
+    name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
 ) -> list[VmHostDeviceInfo]:
     """List physical host devices attached to a virtual machine."""
     return list_vm_host_devices_tool(name_or_id=name_or_id)
@@ -4853,10 +6624,14 @@ def ovirt_vm_host_device_list(
     ),
 )
 def ovirt_vm_host_device_attach(
-    name_or_id: str,
-    host_device_name: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
+    host_device_name: Annotated[
+        str, Field(description="System name of the host device (e.g. 'pci_0000_00_16_3').")
+    ],
+    dry_run: Annotated[
+        bool, Field(description="If True, simulates without attaching the device.")
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
 ) -> VmHardwareResult:
     """Attach a physical host device to a virtual machine."""
     return attach_vm_host_device_tool(
@@ -4872,10 +6647,14 @@ def ovirt_vm_host_device_attach(
     description="Detach a physical host device from a virtual machine.",
 )
 def ovirt_vm_host_device_detach(
-    name_or_id: str,
-    host_device_name: str,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[str, Field(description="Virtual machine name or UUID.")],
+    host_device_name: Annotated[
+        str, Field(description="System name of the host device to detach.")
+    ],
+    dry_run: Annotated[
+        bool, Field(description="If True, simulates without detaching the device.")
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
 ) -> VmHardwareResult:
     """Detach a physical host device from a virtual machine."""
     return detach_vm_host_device_tool(
@@ -4894,14 +6673,32 @@ def ovirt_vm_host_device_detach(
     ),
 )
 def ovirt_vm_snapshot_clone(
-    name_or_id: str,
-    snapshot_id: str,
-    new_name: str,
-    cluster: str | None = None,
-    wait: bool = False,
-    timeout_seconds: int = 180,
-    dry_run: bool = False,
-    confirm: bool = False,
+    name_or_id: Annotated[
+        str, Field(description="Display name or UUID of the source virtual machine.")
+    ],
+    snapshot_id: Annotated[str, Field(description="UUID of the snapshot to clone from.")],
+    new_name: Annotated[
+        str, Field(description="Display name for the newly cloned virtual machine.")
+    ],
+    cluster: Annotated[
+        str | None,
+        Field(
+            description="Optional target cluster name or UUID (defaults to source VM's cluster)."
+        ),
+    ] = None,
+    wait: Annotated[
+        bool,
+        Field(
+            description="If True, waits synchronously until the new VM finishes cloning and reaches 'down' status."
+        ),
+    ] = False,
+    timeout_seconds: Annotated[
+        int, Field(description="Maximum seconds to wait when wait=True.")
+    ] = 180,
+    dry_run: Annotated[
+        bool, Field(description="If True, validates parameters without cloning.")
+    ] = False,
+    confirm: Annotated[bool, Field(description="Confirmation flag required in Safe Mode.")] = False,
 ) -> VmCloneResult:
     """Clone a new virtual machine from a snapshot."""
     return clone_vm_from_snapshot_tool(
@@ -4913,6 +6710,140 @@ def ovirt_vm_snapshot_clone(
         timeout_seconds=timeout_seconds,
         dry_run=dry_run,
         confirm=confirm,
+    )
+
+
+# =========================================================================
+# MCP Resources & Guided Workflow Prompts
+# =========================================================================
+
+
+@mcp.resource(
+    "ovirt://server/config",
+    name="ovirt_server_config",
+    title="oVirt MCP Server Runtime Configuration",
+    description="Sanitized runtime MCP configuration and security posture (no secrets exposed).",
+    mime_type="application/json",
+)
+async def resource_server_config() -> str:
+    """Return sanitized runtime MCP server settings."""
+    cfg = get_config()
+    tools = await mcp.list_tools()
+    payload = {
+        "version": __version__,
+        "ovirt_url": cfg.sanitized_url(),
+        "ovirt_username": cfg.ovirt_username,
+        "ovirt_insecure": cfg.ovirt_insecure,
+        "mcp_safe_mode": cfg.mcp_safe_mode,
+        "mcp_read_only": cfg.mcp_read_only,
+        "mcp_compact_mode": cfg.mcp_compact_mode,
+        "mcp_tool_profile": cfg.mcp_tool_profile,
+        "mcp_tool_groups": cfg.mcp_tool_groups,
+        "mcp_transport": cfg.mcp_transport,
+        "registered_tools_count": len(tools),
+    }
+    return json.dumps(payload, indent=2)
+
+
+@mcp.resource(
+    "ovirt://docs/status-guards",
+    name="ovirt_status_guards_docs",
+    title="oVirt Lifecycle Pre-flight Status Guards",
+    description="Lifecycle state machine rules, transitional state blacklists, and remediation guide.",
+    mime_type="text/markdown",
+)
+def resource_status_guards_docs() -> str:
+    """Return docs/STATUS_GUARDS.md content if available."""
+    doc_path = Path(__file__).resolve().parent.parent.parent / "docs" / "STATUS_GUARDS.md"
+    if doc_path.exists():
+        return doc_path.read_text(encoding="utf-8")
+    return "STATUS_GUARDS.md documentation not available in this installation."
+
+
+@mcp.resource(
+    "ovirt://docs/scheduling-properties",
+    name="ovirt_scheduling_property_specs",
+    title="Cluster Scheduling Policy Property Specifications",
+    description="Allowed units, ranges, and descriptions for cluster scheduling_policy_properties.",
+    mime_type="application/json",
+)
+def resource_scheduling_properties() -> str:
+    """Return cluster scheduling policy property specifications."""
+    return json.dumps(get_scheduling_policy_property_specs(), indent=2)
+
+
+@mcp.resource(
+    "ovirt://inventory/summary",
+    name="ovirt_inventory_summary",
+    title="Live oVirt Infrastructure Inventory Summary",
+    description="Real-time JSON summary of clusters, hosts, and virtual machines.",
+    mime_type="application/json",
+)
+async def resource_inventory_summary() -> str:
+    """Return a compact live snapshot of clusters, hosts, and VMs without blocking the event loop."""
+
+    def _collect() -> dict[str, Any]:
+        clusters = [c.model_dump() for c in list_clusters_tool()]
+        hosts = [h.model_dump() for h in list_hosts_tool()]
+        vms = [v.model_dump() for v in list_vms_tool(max_results=200)]
+        return {
+            "clusters_count": len(clusters),
+            "hosts_count": len(hosts),
+            "vms_count": len(vms),
+            "clusters": clusters,
+            "hosts": hosts,
+            "vms": vms,
+        }
+
+    payload = await anyio.to_thread.run_sync(_collect)
+    return json.dumps(payload, indent=2, default=str)
+
+
+@mcp.prompt(
+    name="ovirt_host_maintenance_workflow",
+    title="Host Maintenance & Evacuation Workflow",
+    description="Safe step-by-step workflow to inspect and place a hypervisor host into maintenance mode.",
+)
+def prompt_host_maintenance(host_name: str) -> str:
+    """Generate a guided safe workflow prompt for host maintenance."""
+    return (
+        f"Safely prepare hypervisor host '{host_name}' for maintenance in oVirt/OLVM:\n"
+        f"1. Call `ovirt_host_get(name_or_id='{host_name}')` to inspect status, active_vms_count, spm_status, and power_management.\n"
+        "2. Verify cluster HA capacity with `ovirt_cluster_get` and check running jobs via `ovirt_job_list`.\n"
+        f"3. Run `ovirt_host_maintenance(name_or_id='{host_name}', dry_run=True)` first to validate preconditions without changing state.\n"
+        "4. Present the dry-run findings to the operator and only execute with `confirm=True` after explicit approval."
+    )
+
+
+@mcp.prompt(
+    name="ovirt_power_saving_tuning",
+    title="Cluster Power Saving & Fencing Audit",
+    description="Guided prompt for validating host fencing and safely tuning cluster power_saving policies.",
+)
+def prompt_power_saving_tuning(cluster_name: str) -> str:
+    """Generate a guided prompt for auditing and configuring cluster power_saving."""
+    return (
+        f"Audit and configure power_saving scheduling for cluster '{cluster_name}':\n"
+        f"1. Inspect `ovirt_cluster_get(name_or_id='{cluster_name}')` and `ovirt_scheduling_policy_get(name_or_id='power_saving')`.\n"
+        "2. Check `ovirt_host_list` and `ovirt_host_fence_agent_list` for every host in the cluster to confirm out-of-band fencing is configured.\n"
+        "3. Preserve existing `custom_scheduling_policy_properties` while adjusting `HighUtilization` (50-99), `LowUtilization` (0-49), `HostsInReserve`, or `EnableAutomaticHostPowerManagement`.\n"
+        f"4. Always simulate first using `ovirt_cluster_update(name_or_id='{cluster_name}', ..., dry_run=True)` before applying with `confirm=True`."
+    )
+
+
+@mcp.prompt(
+    name="ovirt_vm_troubleshooting",
+    title="VM Diagnostics & Telemetry Triage",
+    description="Guided prompt for diagnosing VM outages, high latency, or failed migrations.",
+)
+def prompt_vm_troubleshooting(vm_name: str) -> str:
+    """Generate a diagnostic workflow prompt for VM troubleshooting."""
+    return (
+        f"Diagnose virtual machine '{vm_name}' in oVirt/OLVM using read-only tools:\n"
+        f"1. Call `ovirt_vm_get(name_or_id='{vm_name}', compact=False)` to inspect status, host_name, disks, IOPS/latency, and vNICs.\n"
+        f"2. Check recent lifecycle events with `ovirt_vm_events(name_or_id='{vm_name}', max_results=20)` and `ovirt_job_list`.\n"
+        "3. Inspect the hosting hypervisor (`ovirt_host_stats`, `ovirt_host_events`) and backing storage domains (`ovirt_storage_domain_get`).\n"
+        "4. Summarize root causes and propose remediation steps (`dry_run=True` before any mutating recovery action)."
     )
 
 
@@ -4942,7 +6873,7 @@ def check_connection_cli() -> int:
         print(f"  Version: {status_info.get('version', 'Unknown')}")
         print(f"  API URL: {status_info.get('url', config.sanitized_url())}")
         print("-" * 60)
-        tools_count = len(mcp._tool_manager._tools)
+        tools_count = len(asyncio.run(mcp.list_tools()))
         print(f"[OK] MCP Server Ready: {tools_count} enterprise virtualization tools registered.")
         return 0
     except Exception as exc:
@@ -4971,31 +6902,139 @@ def run_audit_cli() -> int:
     return 1
 
 
-def main() -> None:
-    """Run the MCP server over standard I/O (stdio), network HTTP/SSE transport, or pre-flight check."""
-    import sys
+def list_tools_cli() -> int:
+    """Print registered MCP tools summary to stdout."""
+    tools = sorted(asyncio.run(mcp.list_tools()), key=lambda t: t.name)
+    print(f"ovirt-mcp v{__version__} - {len(tools)} registered tools:")
+    for t in tools:
+        desc = (t.description or "").splitlines()[0] if t.description else ""
+        if len(desc) > 90:
+            desc = desc[:87] + "..."
+        print(f"  - {t.name}: {desc}")
+    return 0
 
-    args = sys.argv[1:]
-    if any(arg in ("--check", "check", "--health", "health") for arg in args):
-        sys.exit(check_connection_cli())
 
-    if any(arg in ("--audit", "audit", "--coverage", "coverage") for arg in args):
-        sys.exit(run_audit_cli())
+def build_cli_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for ovirt-mcp."""
+    parser = argparse.ArgumentParser(
+        prog="ovirt-mcp",
+        description=(
+            "Enterprise Model Context Protocol (MCP) server for oVirt and "
+            "Oracle Linux Virtualization Manager (OLVM)."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  ovirt-mcp                          Start MCP server (default: stdio)\n"
+            "  ovirt-mcp --check                  Test engine connectivity & configuration\n"
+            "  ovirt-mcp --list-tools             List all registered MCP tools\n"
+            "  ovirt-mcp --transport sse --port 8000\n"
+            "                                     Run over HTTP/SSE network transport\n"
+            "\n"
+            "Environment variables: OVIRT_URL, OVIRT_USERNAME, OVIRT_PASSWORD,\n"
+            "MCP_SAFE_MODE, MCP_READ_ONLY, MCP_COMPACT_MODE, MCP_TRANSPORT."
+        ),
+    )
+    parser.add_argument(
+        "action",
+        nargs="?",
+        choices=("check", "health", "audit", "coverage"),
+        help="Optional CLI action instead of starting the MCP server.",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
+        "--check",
+        "--health",
+        action="store_true",
+        dest="check",
+        help="Run a pre-flight connection and configuration health check and exit.",
+    )
+    parser.add_argument(
+        "--audit",
+        "--coverage",
+        action="store_true",
+        dest="audit",
+        help="Run the SDK parity and coverage audit script and exit.",
+    )
+    parser.add_argument(
+        "--list-tools",
+        action="store_true",
+        help="Print all registered MCP tools and exit.",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "sse", "streamable-http"),
+        default=None,
+        help="Override MCP_TRANSPORT ('stdio', 'sse', or 'streamable-http').",
+    )
+    parser.add_argument(
+        "--host",
+        default=None,
+        help="Override MCP_HOST bind address for HTTP/SSE transport.",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Override MCP_PORT listen port for HTTP/SSE transport.",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=("full", "read-only", "core"),
+        default=None,
+        help="Override MCP_TOOL_PROFILE ('full', 'read-only', or 'core').",
+    )
+    parser.add_argument(
+        "--tool-groups",
+        default=None,
+        help="Comma-separated resource groups to expose (e.g. 'vm,host,cluster').",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Run the MCP server over standard I/O (stdio), network HTTP/SSE transport, or CLI utilities."""
+    parser = build_cli_parser()
+    parsed = parser.parse_args(argv)
 
     config = get_config()
-    transport = config.mcp_transport.strip().lower()
+    profile = parsed.profile or config.mcp_tool_profile
+    groups = parsed.tool_groups if parsed.tool_groups is not None else config.mcp_tool_groups
+    enabled_count = mcp.set_tool_filter(profile=profile, groups=groups)
+
+    if parsed.check or parsed.action in ("check", "health"):
+        sys.exit(check_connection_cli())
+
+    if parsed.audit or parsed.action in ("audit", "coverage"):
+        sys.exit(run_audit_cli())
+
+    if parsed.list_tools:
+        sys.exit(list_tools_cli())
+
+    transport = (parsed.transport or config.mcp_transport).strip().lower()
+    host = parsed.host or config.mcp_host
+    port = parsed.port if parsed.port is not None else config.mcp_port
+    logger.info("Active tool profile='%s', exposed_tools=%d", profile, enabled_count)
 
     if transport in ("sse", "streamable-http"):
+        auth_token = config.mcp_auth_token.get_secret_value() if config.mcp_auth_token else None
+        mcp.configure_network_auth(auth_token, host=host, port=port, transport=transport)
         logger.info(
-            "Starting oVirt/OLVM MCP server in network daemon mode (transport='%s', bind='%s:%d')...",
+            "Starting oVirt/OLVM MCP server in network daemon mode (transport='%s', bind='%s:%d', auth=%s)...",
             transport,
-            config.mcp_host,
-            config.mcp_port,
+            host,
+            port,
+            bool(auth_token),
         )
         if transport == "streamable-http":
-            mcp.run(transport="streamable-http", host=config.mcp_host, port=config.mcp_port)
+            mcp.run(transport="streamable-http", host=host, port=port)
         else:
-            mcp.run(transport="sse", host=config.mcp_host, port=config.mcp_port)
+            mcp.run(transport="sse", host=host, port=port)
     else:
         logger.info("Starting oVirt/OLVM MCP server in interactive stdio mode...")
         mcp.run(transport="stdio")

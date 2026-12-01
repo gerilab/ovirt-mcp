@@ -41,6 +41,7 @@ from ovirt_mcp.models.vm import (
     VmSummary,
     VmWatchdogInfo,
 )
+from ovirt_mcp.tool_metadata import poll_until
 from ovirt_mcp.tools.disks import extract_disk_io_stats
 from ovirt_mcp.tools.guards import (
     audit_log,
@@ -51,6 +52,64 @@ from ovirt_mcp.tools.guards import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _wait_for_snapshot_settled(
+    vm_service: Any, vm_name: str, timeout_seconds: float, action_label: str
+) -> None:
+    """Wait until snapshot commit/undo finishes and VM leaves transitional locking states."""
+
+    def _check(_elapsed: float) -> bool | None:
+        refreshed_vm = vm_service.get()
+        vm_st = getattr(getattr(refreshed_vm, "status", None), "value", "").lower()
+        snaps = vm_service.snapshots_service().list()
+        busy = any(
+            getattr(getattr(s, "snapshot_status", None), "value", "").lower()
+            in ("in_preview", "locked")
+            for s in snaps
+        )
+        if not busy and vm_st not in ("image_locked", "saving_state", "restoring_state"):
+            return True
+        return None
+
+    poll_until(
+        timeout_seconds,
+        3,
+        _check,
+        f"Waiting for snapshot {action_label} on VM '{vm_name}'",
+        f"Snapshot {action_label} completed on VM '{vm_name}'.",
+        logger_instance=logger,
+        poll_error_context=f"snapshot {action_label}",
+    )
+
+
+def _wait_for_cloned_vm_down(
+    vms_service: Any, cloned_id: str, new_name: str, timeout_seconds: float, context_label: str
+) -> None:
+    """Wait until a cloned VM finishes disk copying and enters the 'down' state."""
+    last_status = "image_locked"
+
+    def _check(_elapsed: float) -> bool | None:
+        nonlocal last_status
+        cloned_service = vms_service.vm_service(cloned_id)
+        current_cloned = cloned_service.get()
+        st = str(
+            getattr(
+                getattr(current_cloned, "status", None),
+                "value",
+                current_cloned.status or "",
+            )
+        ).lower()
+        last_status = st or "image_locked"
+        return True if st == "down" else None
+
+    poll_until(
+        timeout_seconds,
+        3,
+        _check,
+        lambda: f"Waiting for {context_label} '{new_name}' (status: {last_status})",
+        f"{context_label.capitalize()} '{new_name}' is ready.",
+    )
 
 
 def _is_mock_object(obj: Any) -> bool:
@@ -446,7 +505,17 @@ def list_vms_tool(
     search_query: str | None = None,
     max_results: int = 100,
 ) -> list[VmSummary]:
-    """List virtual machines with optional filtering by cluster, status, or search query."""
+    """List virtual machines with optional filtering by cluster, status, or search query.
+
+    Args:
+        cluster: Optional cluster name to filter virtual machines.
+        status: Optional VM power status filter (e.g. 'up', 'down', 'paused').
+        search_query: Optional raw oVirt engine search expression (e.g. 'name=web*').
+        max_results: Maximum number of virtual machines to return (default: 100).
+
+    Returns:
+        List of VmSummary objects.
+    """
     client = get_client()
     connection = client.get_connection()
     system_service = connection.system_service()
@@ -1440,21 +1509,31 @@ def start_vm_tool(
 
     if wait:
         target_status = "paused" if pause else "up"
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(2)
-            try:
-                refreshed = vm_service.get()
-                ref_status = getattr(getattr(refreshed, "status", None), "value", "").lower()
-                if ref_status == target_status:
-                    current_status = ref_status
-                    break
-                # If engine failed or returned to down
-                if ref_status in ("down", "unknown") and (time.time() - start_time > 10):
-                    current_status = ref_status
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during start wait: %s", poll_exc)
+
+        def _check_vm_started(elapsed: float) -> str | None:
+            nonlocal current_status
+            refreshed = vm_service.get()
+            ref_status = getattr(getattr(refreshed, "status", None), "value", "").lower()
+            if ref_status == target_status:
+                current_status = ref_status
+                return ref_status
+            # If engine failed or returned to down
+            if ref_status in ("down", "unknown") and elapsed > 10:
+                current_status = ref_status
+                return ref_status
+            if ref_status:
+                current_status = ref_status
+            return None
+
+        poll_until(
+            timeout_seconds,
+            2,
+            _check_vm_started,
+            lambda: f"Waiting for VM '{vm_name}' start (status: {current_status or 'starting'})",
+            f"VM '{vm_name}' start wait finished.",
+            logger_instance=logger,
+            poll_error_context="start wait",
+        )
 
         if current_status != target_status:
             audit_log(
@@ -1614,17 +1693,26 @@ def stop_vm_tool(
 
     if wait:
         target_status = "down"
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(2)
-            try:
-                refreshed = vm_service.get()
-                ref_status = getattr(getattr(refreshed, "status", None), "value", "").lower()
-                if ref_status == target_status:
-                    current_status = ref_status
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during stop wait: %s", poll_exc)
+
+        def _check_vm_stopped(_elapsed: float) -> str | None:
+            nonlocal current_status
+            refreshed = vm_service.get()
+            ref_status = getattr(getattr(refreshed, "status", None), "value", "").lower()
+            if ref_status:
+                current_status = ref_status
+            return ref_status if ref_status == target_status else None
+
+        poll_until(
+            timeout_seconds,
+            2,
+            _check_vm_stopped,
+            lambda: (
+                f"Waiting for VM '{vm_name}' {action_type} (status: {current_status or 'stopping'})"
+            ),
+            f"VM '{vm_name}' stopped ({action_type}).",
+            logger_instance=logger,
+            poll_error_context="stop wait",
+        )
 
         if current_status != target_status:
             audit_log(
@@ -1737,18 +1825,25 @@ def reboot_vm_tool(
 
     if wait:
         target_status = "up"
-        start_time = time.time()
-        time.sleep(3)
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(2)
-            try:
-                refreshed = vm_service.get()
-                ref_status = getattr(getattr(refreshed, "status", None), "value", "").lower()
-                if ref_status == target_status:
-                    current_status = ref_status
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during reboot wait: %s", poll_exc)
+
+        def _check_vm_rebooted(_elapsed: float) -> str | None:
+            nonlocal current_status
+            refreshed = vm_service.get()
+            ref_status = getattr(getattr(refreshed, "status", None), "value", "").lower()
+            if ref_status:
+                current_status = ref_status
+            return ref_status if ref_status == target_status else None
+
+        poll_until(
+            timeout_seconds,
+            2,
+            _check_vm_rebooted,
+            lambda: f"Waiting for VM '{vm_name}' reboot (status: {current_status or 'rebooting'})",
+            f"VM '{vm_name}' rebooted.",
+            initial_delay_seconds=3,
+            logger_instance=logger,
+            poll_error_context="reboot wait",
+        )
 
         if current_status != target_status:
             audit_log(
@@ -2431,35 +2526,45 @@ def create_vm_tool(
     # 6. Wait for creation to finish (status reaches 'down' and disks un-locked)
     curr_status = "down"
     if wait:
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(2)
-            try:
-                refreshed = vm_service.get()
-                ref_status = getattr(getattr(refreshed, "status", None), "value", "").lower()
-                if ref_status == "down":
-                    # If initial disk was attached, verify that disk allocation has completed (status != 'locked')
-                    if disk_size_gb and disk_size_gb > 0:
-                        disks_ready = True
-                        disks_service = system_service.disks_service()
-                        attachments = vm_service.disk_attachments_service().list()
-                        for att in attachments:
-                            if hasattr(att, "disk") and att.disk:
-                                d_obj = disks_service.disk_service(att.disk.id).get()
-                                d_status = getattr(
-                                    getattr(d_obj, "status", None), "value", "ok"
-                                ).lower()
-                                if d_status == "locked":
-                                    disks_ready = False
-                                    break
-                        if disks_ready:
-                            curr_status = ref_status
-                            break
-                    else:
+        last_status = "creating"
+
+        def _check_vm_created(_elapsed: float) -> str | None:
+            nonlocal curr_status, last_status
+            refreshed = vm_service.get()
+            ref_status = getattr(getattr(refreshed, "status", None), "value", "").lower()
+            last_status = ref_status or "creating"
+            if ref_status == "down":
+                # If initial disk was attached, verify that disk allocation has completed (status != 'locked')
+                if disk_size_gb and disk_size_gb > 0:
+                    disks_ready = True
+                    disks_service = system_service.disks_service()
+                    attachments = vm_service.disk_attachments_service().list()
+                    for att in attachments:
+                        if hasattr(att, "disk") and att.disk:
+                            d_obj = disks_service.disk_service(att.disk.id).get()
+                            d_status = getattr(
+                                getattr(d_obj, "status", None), "value", "ok"
+                            ).lower()
+                            if d_status == "locked":
+                                disks_ready = False
+                                break
+                    if disks_ready:
                         curr_status = ref_status
-                        break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during create wait: %s", poll_exc)
+                        return ref_status
+                else:
+                    curr_status = ref_status
+                    return ref_status
+            return None
+
+        poll_until(
+            timeout_seconds,
+            2,
+            _check_vm_created,
+            lambda: f"Waiting for VM '{name}' creation (status: {last_status})",
+            f"VM '{name}' created.",
+            logger_instance=logger,
+            poll_error_context="create wait",
+        )
     else:
         status_val = getattr(getattr(created_vm, "status", None), "value", "down")
         curr_status = str(status_val).lower()
@@ -2818,12 +2923,18 @@ def delete_vm_tool(
         logger.info("Force-stopping VM '%s' before deletion...", vm_name)
         try:
             vm_service.stop(force=True)
-            stop_start = time.time()
-            while time.time() - stop_start < 30:
-                time.sleep(2)
-                refreshed = vm_service.get()
-                if getattr(getattr(refreshed, "status", None), "value", "").lower() == "down":
-                    break
+            poll_until(
+                30,
+                2,
+                lambda _elapsed: (
+                    True
+                    if getattr(getattr(vm_service.get(), "status", None), "value", "").lower()
+                    == "down"
+                    else None
+                ),
+                f"Force-stopping VM '{vm_name}' before deletion",
+                f"VM '{vm_name}' stopped before deletion.",
+            )
         except Exception as stop_exc:
             logger.warning("Error during pre-deletion force stop of VM '%s': %s", vm_name, stop_exc)
 
@@ -2849,14 +2960,22 @@ def delete_vm_tool(
         ) from exc
 
     if wait:
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(2)
+
+        def _check_vm_deleted(_elapsed: float) -> bool | None:
             try:
                 vm_service.get()
+                return None
             except Exception:
                 # Successfully removed from engine
-                break
+                return True
+
+        poll_until(
+            timeout_seconds,
+            2,
+            _check_vm_deleted,
+            f"Waiting for VM '{vm_name}' deletion to complete",
+            f"VM '{vm_name}' deleted.",
+        )
 
     audit_log(
         "delete_vm",
@@ -3002,43 +3121,50 @@ def migrate_vm_tool(
     status_after = "migrating"
 
     if wait:
-        start_time = time.time()
-        # Brief sleep for migration state to register
-        time.sleep(3)
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(3)
-            try:
-                refreshed = vm_service.get()
-                ref_status = getattr(getattr(refreshed, "status", None), "value", "").lower()
-                if ref_status == "up":
-                    # Check host changed or reached target
-                    ref_host = getattr(refreshed, "host", None)
-                    ref_host_id = getattr(ref_host, "id", None) if ref_host else None
-                    ref_host_name = getattr(ref_host, "name", None) if ref_host else None
+        last_status = "migrating"
 
-                    # In oVirt REST API, refreshed.host is a shallow reference containing only id
-                    matched_target = False
-                    if not target_host_id:
-                        # Target host was omitted (engine chose): any UP host is accepted once migrated
-                        matched_target = True
-                        if not target_host_name and ref_host_id:
-                            try:
-                                h_obj = (
-                                    system_service.hosts_service().host_service(ref_host_id).get()
-                                )
-                                target_host_name = getattr(h_obj, "name", None)
-                            except Exception:
-                                pass
-                    elif (ref_host_id and str(ref_host_id) == str(target_host_id)) or (
-                        ref_host_name and str(ref_host_name) == str(target_host_name)
-                    ):
-                        matched_target = True
+        def _check_vm_migrated(_elapsed: float) -> str | None:
+            nonlocal status_after, target_host_name, last_status
+            refreshed = vm_service.get()
+            ref_status = getattr(getattr(refreshed, "status", None), "value", "").lower()
+            last_status = ref_status or "migrating"
+            if ref_status == "up":
+                # Check host changed or reached target
+                ref_host = getattr(refreshed, "host", None)
+                ref_host_id = getattr(ref_host, "id", None) if ref_host else None
+                ref_host_name = getattr(ref_host, "name", None) if ref_host else None
 
-                    if matched_target:
-                        status_after = "up"
-                        break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during migration wait: %s", poll_exc)
+                # In oVirt REST API, refreshed.host is a shallow reference containing only id
+                matched_target = False
+                if not target_host_id:
+                    # Target host was omitted (engine chose): any UP host is accepted once migrated
+                    matched_target = True
+                    if not target_host_name and ref_host_id:
+                        try:
+                            h_obj = system_service.hosts_service().host_service(ref_host_id).get()
+                            target_host_name = getattr(h_obj, "name", None)
+                        except Exception:
+                            pass
+                elif (ref_host_id and str(ref_host_id) == str(target_host_id)) or (
+                    ref_host_name and str(ref_host_name) == str(target_host_name)
+                ):
+                    matched_target = True
+
+                if matched_target:
+                    status_after = "up"
+                    return status_after
+            return None
+
+        poll_until(
+            timeout_seconds,
+            3,
+            _check_vm_migrated,
+            lambda: f"Waiting for VM '{vm_name}' live migration (status: {last_status})",
+            f"VM '{vm_name}' live migration completed.",
+            initial_delay_seconds=3,
+            logger_instance=logger,
+            poll_error_context="migration wait",
+        )
 
         if status_after != "up":
             audit_log(
@@ -3368,16 +3494,24 @@ def create_vm_snapshot_tool(
 
     if wait and snap_id:
         snap_service = vm_service.snapshots_service().snapshot_service(snap_id)
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(3)
-            try:
-                refreshed = snap_service.get()
-                st = getattr(getattr(refreshed, "snapshot_status", None), "value", "").lower()
-                if st == "ok":
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during snapshot create: %s", poll_exc)
+        last_snap_status = "locked"
+
+        def _check_snap_ok(_elapsed: float) -> bool | None:
+            nonlocal last_snap_status
+            refreshed = snap_service.get()
+            st = getattr(getattr(refreshed, "snapshot_status", None), "value", "").lower()
+            last_snap_status = st or "locked"
+            return True if st == "ok" else None
+
+        poll_until(
+            timeout_seconds,
+            3,
+            _check_snap_ok,
+            lambda: f"Waiting for snapshot '{description}' creation (status: {last_snap_status})",
+            f"Snapshot '{description}' created.",
+            logger_instance=logger,
+            poll_error_context="snapshot create",
+        )
 
     audit_log(
         "create_vm_snapshot",
@@ -3534,21 +3668,26 @@ def restore_vm_snapshot_tool(
             ) from exc
 
     if wait:
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(3)
-            try:
-                snaps = vm_service.snapshots_service().list()
-                busy = any(
-                    getattr(getattr(s, "snapshot_status", None), "value", "").lower() == "locked"
-                    for s in snaps
-                )
-                refreshed = vm_service.get()
-                st = getattr(getattr(refreshed, "status", None), "value", "").lower()
-                if not busy and st in ("down", "up"):
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during snapshot restore: %s", poll_exc)
+
+        def _check_snap_restored(_elapsed: float) -> bool | None:
+            snaps = vm_service.snapshots_service().list()
+            busy = any(
+                getattr(getattr(s, "snapshot_status", None), "value", "").lower() == "locked"
+                for s in snaps
+            )
+            refreshed = vm_service.get()
+            st = getattr(getattr(refreshed, "status", None), "value", "").lower()
+            return True if not busy and st in ("down", "up") else None
+
+        poll_until(
+            timeout_seconds,
+            3,
+            _check_snap_restored,
+            f"Waiting for snapshot '{snapshot_id}' restore on VM '{vm_name}'",
+            f"Snapshot '{snapshot_id}' restored on VM '{vm_name}'.",
+            logger_instance=logger,
+            poll_error_context="snapshot restore",
+        )
 
     audit_log(
         "restore_vm_snapshot",
@@ -3698,16 +3837,21 @@ def preview_vm_snapshot_tool(
             ) from exc
 
     if wait:
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(3)
-            try:
-                refreshed_snap = snap_service.get()
-                st = getattr(getattr(refreshed_snap, "snapshot_status", None), "value", "").lower()
-                if st == "in_preview":
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during snapshot preview: %s", poll_exc)
+
+        def _check_snap_preview(_elapsed: float) -> bool | None:
+            refreshed_snap = snap_service.get()
+            st = getattr(getattr(refreshed_snap, "snapshot_status", None), "value", "").lower()
+            return True if st == "in_preview" else None
+
+        poll_until(
+            timeout_seconds,
+            3,
+            _check_snap_preview,
+            f"Waiting for snapshot '{snapshot_id}' preview on VM '{vm_name}'",
+            f"Snapshot '{snapshot_id}' is in preview on VM '{vm_name}'.",
+            logger_instance=logger,
+            poll_error_context="snapshot preview",
+        )
 
     audit_log(
         "preview_vm_snapshot",
@@ -3806,22 +3950,7 @@ def commit_vm_snapshot_tool(
             ) from exc
 
     if wait:
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(3)
-            try:
-                refreshed_vm = vm_service.get()
-                vm_st = getattr(getattr(refreshed_vm, "status", None), "value", "").lower()
-                snaps = vm_service.snapshots_service().list()
-                busy = any(
-                    getattr(getattr(s, "snapshot_status", None), "value", "").lower()
-                    in ("in_preview", "locked")
-                    for s in snaps
-                )
-                if not busy and vm_st not in ("image_locked", "saving_state", "restoring_state"):
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during snapshot commit: %s", poll_exc)
+        _wait_for_snapshot_settled(vm_service, vm_name, timeout_seconds, "commit")
 
     audit_log("commit_vm_snapshot", vm_name, {"vm_id": vm_id}, "SUCCESS")
     return VmSnapshotResult(
@@ -3910,22 +4039,7 @@ def undo_vm_snapshot_tool(
             ) from exc
 
     if wait:
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(3)
-            try:
-                refreshed_vm = vm_service.get()
-                vm_st = getattr(getattr(refreshed_vm, "status", None), "value", "").lower()
-                snaps = vm_service.snapshots_service().list()
-                busy = any(
-                    getattr(getattr(s, "snapshot_status", None), "value", "").lower()
-                    in ("in_preview", "locked")
-                    for s in snaps
-                )
-                if not busy and vm_st not in ("image_locked", "saving_state", "restoring_state"):
-                    break
-            except Exception as poll_exc:
-                logger.debug("Transient poll error during snapshot undo: %s", poll_exc)
+        _wait_for_snapshot_settled(vm_service, vm_name, timeout_seconds, "undo")
 
     audit_log("undo_vm_snapshot", vm_name, {"vm_id": vm_id}, "SUCCESS")
     return VmSnapshotResult(
@@ -4031,11 +4145,11 @@ def delete_vm_snapshot_tool(
             ) from exc
 
     if wait:
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(3)
+
+        def _check_snap_deleted(_elapsed: float) -> bool | None:
             try:
                 snap_service.get()
+                return None
             except Exception:
                 # Successfully removed from snapshots; verify remaining are not locked
                 try:
@@ -4045,10 +4159,17 @@ def delete_vm_snapshot_tool(
                         == "locked"
                         for s in remaining
                     )
-                    if not busy:
-                        break
+                    return True if not busy else None
                 except Exception:
-                    break
+                    return True
+
+        poll_until(
+            timeout_seconds,
+            3,
+            _check_snap_deleted,
+            f"Waiting for snapshot '{snapshot_id}' deletion and disk consolidation",
+            f"Snapshot '{snapshot_id}' deleted.",
+        )
 
     audit_log(
         "delete_vm_snapshot",
@@ -4209,23 +4330,7 @@ def clone_vm_tool(
 
     # 6. Wait if requested
     if wait and cloned_id and cloned_id != "pending-id":
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(3)
-            try:
-                cloned_service = vms_service.vm_service(cloned_id)
-                current_cloned = cloned_service.get()
-                st = str(
-                    getattr(
-                        getattr(current_cloned, "status", None),
-                        "value",
-                        current_cloned.status or "",
-                    )
-                ).lower()
-                if st == "down":
-                    break
-            except Exception:
-                pass
+        _wait_for_cloned_vm_down(vms_service, cloned_id, new_name, timeout_seconds, "cloned VM")
 
     audit_log(
         "ovirt_vm_clone",
@@ -4395,23 +4500,9 @@ def clone_vm_from_snapshot_tool(
 
     # 6. Wait if requested
     if wait and cloned_id and cloned_id != "pending-id":
-        start_time = time.time()
-        while time.time() - start_time < timeout_seconds:
-            time.sleep(3)
-            try:
-                cloned_service = vms_service.vm_service(cloned_id)
-                current_cloned = cloned_service.get()
-                st = str(
-                    getattr(
-                        getattr(current_cloned, "status", None),
-                        "value",
-                        current_cloned.status or "",
-                    )
-                ).lower()
-                if st == "down":
-                    break
-            except Exception:
-                pass
+        _wait_for_cloned_vm_down(
+            vms_service, cloned_id, new_name, timeout_seconds, "snapshot clone"
+        )
 
     audit_log(
         "ovirt_vm_snapshot_clone",

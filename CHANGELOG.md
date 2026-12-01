@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.16] - 2026-12-01
+
+### Added
+- **CLI Support (`argparse`)**: Added `--help` (`-h`), `--version` (`-V`), `--list-tools`, `--profile` (`full`, `read-only`, `core`), `--tool-groups`, `--transport`, `--host`, `--port`, alongside `--check` and `--audit`.
+- **Standard MCP `ToolAnnotations` & `title` (`197 / 197` Tools)**: Added `src/ovirt_mcp/tool_metadata.py` with `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`, and human-readable titles for every tool.
+- **Full `inputSchema` Parameter Descriptions (`924 / 924` Parameters)**: Annotated all 924 `@mcp.tool` parameters declaratively in `server.py` using Pydantic V2 `Annotated[type, Field(description=...)]`.
+- **Context Optimization Profiles & Group Filtering**: Added `MCP_TOOL_PROFILE` (`full`, `read-only`, `core`) and `MCP_TOOL_GROUPS` filtering using clean public `MCPServer.list_tools()` and `MCPServer.call_tool()` overrides.
+- **MCP Resources & Guided Prompts**: Registered `ovirt://server/config`, `ovirt://docs/status-guards`, `ovirt://docs/scheduling-properties`, and async `ovirt://inventory/summary` resources plus `ovirt_host_maintenance_workflow`, `ovirt_power_saving_tuning`, and `ovirt_vm_troubleshooting` workflow prompts.
+- **Progress Instrumentation & Error Consistency**: Instrumented `OvirtMCPServer.call_tool` with `ContextVar` progress reporting (`wait=True` / `report_tool_progress` / unified `poll_until` across VM, host, disk, and template polling loops) and updated `ovirt_test_connection` (`SystemStatus`) plus `ovirt_host_storage_list` (`list[HostStorageConnectionInfo]`) to return strictly typed Pydantic V2 models instead of raw dictionaries (`ToolError` on connection failure).
+- **Developer Skill Alignment**: Updated `SKILL.md` and `.agents/skills/ovirt-mcp-developer/SKILL.md` with mandatory MCP protocol schema, annotations, parameter description, progress, and CLI rules.
+
+### Security & Reliability
+- **Thread-Safe Engine Client & Graceful Shutdown**: Isolated `ovirtsdk4.Connection` instances per worker thread (`threading.local` + `RLock`) inside `OvirtClient` and added async `lifespan` cleanup closing all active SDK connections on shutdown.
+- **Fail-Closed TLS Verification**: Removed silent downgrade to `insecure=True` when CA certificates cannot be auto-downloaded (`OVIRT_INSECURE=false` now strictly enforces verification), and hardened CA certificate caching with atomic temp-file replacement plus full PEM validation (`BEGIN`/`END CERTIFICATE`).
+- **Network Transport Bearer Authentication**: Added `MCP_AUTH_TOKEN` (`SecretStr`) enforcement via constant-time `StaticBearerTokenVerifier` for `sse` and `streamable-http` transports, plus startup warnings on non-loopback binds without authentication.
+- **Thread-Safe Audit Logging & Guard Deduplication**: Serialized `audit_log` JSON Lines file appends with a `threading.Lock`, and consolidated the six `require_*_status` validators in `tools/guards.py` behind a single shared `_require_entity_status` helper.
+
 ## [0.8.15] - 2026-12-01
 
 ### Added
